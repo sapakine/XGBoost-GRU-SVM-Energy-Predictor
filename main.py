@@ -3,6 +3,7 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from sklearn import preprocessing
+from sklearn.linear_model import Ridge
 from sklearn.model_selection import train_test_split
 from sklearn.tree import DecisionTreeRegressor
 from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
@@ -207,6 +208,27 @@ def plotPredictionsvsReal(truey, predy):
     plt.tight_layout()
     plt.show()
 
+def trainMetaLearner(ensDF):
+    X = ensDF[['DecisionTree','GRU']]
+    Y = ensDF[['Actual']]
+    Xtrain, Xtest, Ytrain, Ytest = train_test_split(X, Y, test_size=0.2, random_state=42)
+
+    MetaModel = Ridge(alpha=0.1)
+    MetaModel.fit(Xtrain, Ytrain)
+
+    predictions = MetaModel.predict(Xtest)
+    mse = mean_squared_error(Ytest, predictions)
+    mae = mean_absolute_error(Ytest, predictions)
+    r2 = r2_score(Ytest, predictions)
+    print(f"\nMeta Model Results:")
+    print(f"MSE: {mse}")
+    print(f"MAE: {mae}")
+    print(f"R2: {r2}")
+
+    plotPredictionsvsReal(Ytest, predictions)
+
+    return MetaModel
+
 def main():
     # Load raw data
     raw = pd.read_csv("archive/Energy_consumption.csv")
@@ -255,9 +277,10 @@ def main():
         print("2. Train and evaluate GRU model")
         print("3. View model performance metrics")
         print("4. View current contents of ensemble Dataset")
-        print("5. Exit")
+        print("5. Train and evaluate Meta Learner")
+        print("6. Exit")
 
-        choice = input("Enter your choice (1-5): ").strip()
+        choice = input("Enter your choice (1-6): ").strip()
         if choice == '1':
             model, mse, mae, r2 = trainDecisionTree(Xtrain, Ytrain, Xtest, Ytest)
             print(ensDF)
@@ -320,6 +343,10 @@ def main():
             input("\nPress Enter to continue...")
 
         elif choice == '5':
+            trainMetaLearner(ensDF)
+            input("\nPress Enter to continue...")
+
+        elif choice == '6':
             print("Exiting...")
             break
         else:
