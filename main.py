@@ -25,18 +25,24 @@ def preprocessDataset(data: pd.DataFrame, window: int = 12, WeekendToggle: bool 
     def WordsToData(colname, mapping):
         data[colname] = data[colname].replace(mapping)
         #Fill any NA values with int 0.
+        data[colname] = pd.to_numeric(data[colname], errors='coerce')
         data[colname] = data[colname].fillna(0).astype(int)
 
-    WordsToData('HVACUsage', {'Off': 0, 'On': 1})
-    WordsToData('LightingUsage', {'Off': 0, 'On': 1})
-    WordsToData('Holiday', {'No': 0, 'Yes': 1})
+    #WordsToData('HVACUsage', {'Off': 0, 'On': 1})
+    #WordsToData('LightingUsage', {'Off': 0, 'On': 1})
+    #WordsToData('Holiday', {'No': 0, 'Yes': 1})
+    WordsToData('holidayType', {'No Holiday': 1, 'Country Holiday': 0, 'Term 1 Holiday' : 0, 'Term 2 Holiday': 0, 'Term 3 Holiday' : 0, 'Term 4 Holiday' : 0})
+    WordsToData('season', {'Summer': 0,'Autumn': 1, 'Spring': 2, 'Winter': 3})
+    WordsToData('term', {'Out of Term' : 0, 'Term 1' : 1, 'Term 2' : 2, 'Term 3' : 3, 'Term 4' : 4})
+    WordsToData('dayType', {'Country Holiday': 0, 'Term 1 Holiday' : 0, 'Term 2 Holiday': 0, 'Term 3 Holiday' : 0, 'Term 4 Holiday' : 0, 'Term 1 Weekend': 1, 'Term 2 Weekend': 1, 'Term 3 Weekend': 1, 'Term 4 Weekend': 1, 'Term 1 School Day': 2, 'Term 2 School Day': 2, 'Term 3 School Day': 2, 'Term 4 School Day': 2})
+    WordsToData('schoolDay', {'no': 0, 'yes': 1})
 
     #weekendtoggle on is always better so this may be redundant, but I will leave it incase its useful on a new dataset.
-    if WeekendToggle:
-        daymap = {'Monday': 0, 'Tuesday': 0, 'Wednesday': 0, 'Thursday': 0, 'Friday': 0, 'Saturday': 1, 'Sunday': 1}
-    else:
-        daymap = {'Monday': 1, 'Tuesday': 2, 'Wednesday': 3, 'Thursday': 4, 'Friday': 5, 'Saturday': 6, 'Sunday': 7}
-    data['DayOfWeek'] = data['DayOfWeek'].replace(daymap)
+    #if WeekendToggle:
+    #    daymap = {'Monday': 0, 'Tuesday': 0, 'Wednesday': 0, 'Thursday': 0, 'Friday': 0, 'Saturday': 1, 'Sunday': 1}
+    #else:
+    #    daymap = {'Monday': 1, 'Tuesday': 2, 'Wednesday': 3, 'Thursday': 4, 'Friday': 5, 'Saturday': 6, 'Sunday': 7}
+    #data['DayOfWeek'] = data['DayOfWeek'].replace(daymap)
 
     #drop any new NA values that may have occured.
     data = data.dropna().reset_index(drop=True)
@@ -231,12 +237,15 @@ def trainMetaLearner(ensDF):
 
 def main():
     # Load raw data
-    raw = pd.read_csv("archive/Energy_consumption.csv")
+    #raw = pd.read_csv("archive/Energy_consumption.csv")
+    raw = pd.read_csv("archive/other datasets/combined_enhanced.csv")
     PPData = preprocessDataset(raw, window=3, WeekendToggle=True)
 
-    columns = ['Temperature', 'Humidity', 'SquareFootage', 'Occupancy', 'HVACUsage', 'LightingUsage', 'RenewableEnergy', 'DayOfWeek', 'Holiday']
+    #columns = ['Temperature', 'Humidity', 'SquareFootage', 'Occupancy', 'HVACUsage', 'LightingUsage', 'RenewableEnergy', 'DayOfWeek', 'Holiday']
+    columns = ['month','weekday','holidayType','hour','season','term','dayType','schoolDay']
     X = PPData[columns]
-    y = PPData['EnergyConsumption'].values.reshape(-1, 1)  # 2D for scaler
+    #y = PPData['EnergyConsumption'].values.reshape(-1, 1)  # 2D for scaler
+    y = PPData['kWh'].values.reshape(-1, 1)
 
     # scale so the AI can use
     MinMaxScalerX = preprocessing.MinMaxScaler()
