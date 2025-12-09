@@ -245,7 +245,7 @@ def trainMetaLearner(ensDF):
     print(f"MAE: {mae}")
     print(f"R2: {r2}")
 
-    plotPredictionsvsReal(Ytest, predictions)
+    plotPredictionsvsReal(Ytest.values.flatten(), predictions)
 
     return MetaModel
 
