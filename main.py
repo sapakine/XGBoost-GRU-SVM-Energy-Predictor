@@ -1,10 +1,9 @@
-import time
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from sklearn import preprocessing
 from sklearn.linear_model import Ridge
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import train_test_split, GridSearchCV, TimeSeriesSplit
 from sklearn.tree import DecisionTreeRegressor
 from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
 import tensorflow.keras
@@ -155,9 +154,32 @@ def PrintModelPerformance():
 
 def trainDecisionTree(Xtrain, Ytrain, Xtest, Ytest):
     print("\nTraining Decision Tree model...")
-    model = DecisionTreeRegressor(max_depth=10, random_state=42)
 
-    model.fit(Xtrain, Ytrain)
+    choice = input("Would you like to grid search parameters? [y/n]: ")
+    if choice == 'y':
+        model = DecisionTreeRegressor(random_state=42)
+
+        GridSearchGrid = {'max_depth': [5, 10, 15, 20, None],
+                          'min_samples_split': [2, 5, 10],
+                          'min_samples_leaf': [1, 2, 4]}
+
+        Split = TimeSeriesSplit(n_splits=5)
+
+        Search = GridSearchCV(
+            estimator=model,
+            param_grid=GridSearchGrid,
+            cv=Split,
+            scoring='neg_mean_squared_error',
+            verbose=2
+        )
+        Search.fit(Xtrain, Ytrain)
+        model = Search.best_estimator_
+        print("\nBest Parameters: " + str(Search.best_params_))
+
+    else:
+        model = DecisionTreeRegressor(max_depth=5, min_samples_leaf=4, min_samples_split=2,random_state=42)
+        model.fit(Xtrain, Ytrain)
+
     predictions = model.predict(Xtest)
 
     mse = mean_squared_error(Ytest, predictions)
@@ -233,8 +255,21 @@ def trainMetaLearner(ensDF):
     Y = ensDF[['Actual']]
     Xtrain, Xtest, Ytrain, Ytest = train_test_split(X, Y, test_size=0.2, random_state=42)
 
-    MetaModel = Ridge(alpha=0.1)
-    MetaModel.fit(Xtrain, Ytrain)
+    choice = input("Would you like to grid search parameters? [y/n]: ")
+    if choice == 'y':
+        MetaModel = Ridge()
+        GridSearchGrid = {'alpha': [0.001, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.1, 1.0, 10.0, 15.0, 20.0, 50.0, 75.0, 100.0, 150.0, 200.0]}
+        Search = GridSearchCV(
+            estimator = MetaModel,
+            param_grid = GridSearchGrid,
+            cv = 5,
+            scoring = 'neg_mean_squared_error')
+        Search.fit(Xtrain, Ytrain)
+        MetaModel = Search.best_estimator_
+        print("\nBest Parameters: " + str(Search.best_params_))
+    else:
+        MetaModel = Ridge(alpha = 100)
+        MetaModel.fit(Xtrain, Ytrain)
 
     predictions = MetaModel.predict(Xtest)
     mse = mean_squared_error(Ytest, predictions)
