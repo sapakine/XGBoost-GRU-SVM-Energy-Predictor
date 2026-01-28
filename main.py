@@ -11,6 +11,11 @@ from tensorflow.keras import layers
 
 ModelPerformanceFilePath = "ModelPerformance.csv"
 
+#The Models
+DecisionTree = None
+GRU = None
+Meta = None
+
 def preprocessDataset(data: pd.DataFrame, window: int = 12, WeekendToggle: bool = True) -> pd.DataFrame:
     data = data.copy()
 
@@ -284,6 +289,60 @@ def trainMetaLearner(ensDF):
 
     return MetaModel
 
+def GenerateBuildingDataframe(squareFootage, Occupancy, HVACusage, LightingUsage, renewable):
+    #8760 periods = 1 year.
+    dates = pd.date_range(start='2026-01-01 00:00:00', periods=8760, freq='h')
+    DataFrame = pd.DataFrame({'Timestamp': dates})
+    #average temp/humidity values for Essex month by month. Placeholder values, but should serve well.
+    TempArray = [4.92,5.52,7.56,10.72,13.63,16.67,19.23,18.92,16.25,12.68,8.59,6.08]
+    HumidityArray = [87.37,83.77,81.86,79.46,79.28,79.93,74.79,73.42,76.08,81.25,85.43,87.87]
+    DataFrame['Temperature'] = DataFrame['Timestamp'].dt.month.apply(lambda x: TempArray[x - 1])
+    DataFrame['Humidity'] = DataFrame['Timestamp'].dt.month.apply(lambda x: HumidityArray[x - 1])
+    DataFrame['SquareFootage'] = squareFootage
+    DataFrame['Occupancy'] = Occupancy
+    DataFrame['HVACUsage'] = HVACusage
+    DataFrame['LightingUsage'] = LightingUsage
+    DataFrame['RenewableEnergy'] = renewable
+    DataFrame['DayOfWeek'] = DataFrame['Timestamp'].dt.day_name()
+    DataFrame['Holiday'] = 'No'
+    DataFrame['EnergyConsumption'] = 0
+
+    #preprocess
+    DataFrame = preprocessDataset(DataFrame,3,True)
+
+    return DataFrame
+
+def Forecast(DataFrame, DecisionTree, GRU, Meta, MinMaxScalerX, MinMaxScalerY, columns):
+    Xforecast = DataFrame[columns]
+    XscaledArray = MinMaxScalerX.transform(Xforecast)
+    #the model is very picky about having labelled data, so convert to a dataframe w the column names
+    Xscaled = pd.DataFrame(XscaledArray, columns=columns)
+
+    #ridge needs input from GRU and DecisionTree to make a prediction.
+    #first make sequences for the GRU (code taken from my main function, same process but without Y)
+    samples = 24
+    Xsequences = []
+    for i in range(len(Xscaled) - samples):
+        Xsequences.append(Xscaled[i:(i + samples)])
+    Xsequences = np.array(Xsequences)
+
+    #Now predict
+    GRUprediction = GRU.predict(Xsequences)
+    DecisionTreeprediction = DecisionTree.predict(Xscaled)
+
+    #Now scale
+    GRUprediction = MinMaxScalerY.inverse_transform(GRUprediction).flatten()
+    DecisionTreePrediction = MinMaxScalerY.inverse_transform((DecisionTreeprediction).reshape(-1,1)).flatten()
+
+    #just like before, alignment issues with GRU and decision tree. align them by cutting 24 off of the decision tree.
+    DecisionTreePrediction = DecisionTreePrediction[samples:]
+
+    #Now, finally, the meta learner can be used
+    Input = pd.DataFrame({'DecisionTree': DecisionTreePrediction,'GRU': GRUprediction})
+    Forecast = Meta.predict(Input)
+
+    return Forecast.flatten()
+
 def main():
     # Load raw data
     raw = pd.read_csv("archive/Energy_consumption.csv")
@@ -344,11 +403,13 @@ def main():
         print("3. View model performance metrics")
         print("4. View current contents of ensemble Dataset")
         print("5. Train and evaluate Meta Learner")
-        print("6. Exit")
+        print("6. Forecast energy usage of a building")
+        print("7. Exit")
 
-        choice = input("Enter your choice (1-6): ").strip()
+        choice = input("Enter your choice (1-7): ").strip()
         if choice == '1':
             model, mse, mae, r2 = trainDecisionTree(Xtrain, Ytrain, Xtest, Ytest)
+            DecisionTree = model
             print(ensDF)
             predictions = model.predict(Xtest)
             print(f"\nDecision Tree Results:\nMSE: {mse:.4f}\nMAE: {mae:.4f}\nR²: {r2:.4f}")
@@ -380,6 +441,7 @@ def main():
 
         elif choice == '2':
             model, mse, mae, r2, history, YtestOG, PredictionsOG = trainGRU(XtrainSeq, YtrainSeq, XtestSeq, YtestSeq, MinMaxScalerY)
+            GRU = model
 
             # Plot predictions vs actual
             plotPredictionsvsReal(YtestOG,PredictionsOG)
@@ -409,10 +471,39 @@ def main():
             input("\nPress Enter to continue...")
 
         elif choice == '5':
-            trainMetaLearner(ensDF)
+            Meta = trainMetaLearner(ensDF)
             input("\nPress Enter to continue...")
 
         elif choice == '6':
+            print("enter building parameters: ")
+            #weather/humidity data will be using filler values for now.
+            squareFootage = input("Please input buildings square footage: ")
+            Occupancy = input("Please input buildings occupancy: ")
+            HVACusage = input("Please input HVAC usage (On/Off): ")
+            LightingUsage = input("Please input lighting usage (On/Off): ")
+            renewable = input("Please input the rough contribution of renewable energy as a percentage. If this is unknown, please input 'x': ")
+            if renewable == 'x':
+                #okay, so this is a bit contentious. I have checked the dataset, and am not 100% certain what this means exactly.
+                #my personal deduction, is that this accounts for renewable energy produced and consumed on-site, as opposed to generated elsewhere.
+                #This is because it makes the most logical sense for impact on energy consumption numbers, and also because the values (0-30 roughly) fall vaguely in line with what I'd expect.
+                #So, what do we expect? It's actually fairly unclear how much energy non-domestic buildings generate and consume through these means, as it isn't metered.
+                #according to this government paper: https://assets.publishing.service.gov.uk/media/68a5c7618e2cb87576994d45/non-domestic-national-energy-efficiency-data-framework-2025.pdf
+                #74% of non-domestic energy consumption comes from the grid. This implies that ~26% of the consumption is from something like renewables.
+                #This number falls in-line with the upper values in the generated dataset, but I fear may be highly skewed as schoolbuildings impact on these statistics are negligible compared to
+                #factories, for example, which greatly skew the dataset. For now, I will leave it at 26, but this should be reviewed and a better figure found for an average if possible.
+                renewable = 26
+
+            #holidays will be set to all 'no' for now.
+            DataFrame = GenerateBuildingDataframe(squareFootage,Occupancy,HVACusage,LightingUsage,renewable)
+            MetaForecast = Forecast(DataFrame,DecisionTree, GRU, Meta, MinMaxScalerX, MinMaxScalerY, columns)
+
+            plt.figure(figsize=(15, 6))
+            plt.plot(MetaForecast)
+            plt.ylabel("Energy Consumption (kWh)")
+            plt.xlabel("One year (Jan-December)")
+            plt.show()
+
+        elif choice == '7':
             print("Exiting...")
             break
         else:
