@@ -8,6 +8,10 @@ from sklearn.tree import DecisionTreeRegressor
 from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
 import tensorflow.keras
 from tensorflow.keras import layers
+from geopy.geocoders import Nominatim
+import openmeteo_requests
+import requests_cache
+from retry_requests import retry
 
 ModelPerformanceFilePath = "ModelPerformance.csv"
 
@@ -289,15 +293,50 @@ def trainMetaLearner(ensDF):
 
     return MetaModel
 
-def GenerateBuildingDataframe(squareFootage, Occupancy, HVACusage, LightingUsage, renewable):
+def GenerateBuildingDataframe(squareFootage, Occupancy, HVACusage, LightingUsage, renewable, address):
     #8760 periods = 1 year.
-    dates = pd.date_range(start='2026-01-01 00:00:00', periods=8760, freq='h')
+    dates = pd.date_range(start='2025-01-01 00:00:00', periods=8760, freq='h')
     DataFrame = pd.DataFrame({'Timestamp': dates})
-    #average temp/humidity values for Essex month by month. Placeholder values, but should serve well.
-    TempArray = [4.92,5.52,7.56,10.72,13.63,16.67,19.23,18.92,16.25,12.68,8.59,6.08]
-    HumidityArray = [87.37,83.77,81.86,79.46,79.28,79.93,74.79,73.42,76.08,81.25,85.43,87.87]
-    DataFrame['Temperature'] = DataFrame['Timestamp'].dt.month.apply(lambda x: TempArray[x - 1])
-    DataFrame['Humidity'] = DataFrame['Timestamp'].dt.month.apply(lambda x: HumidityArray[x - 1])
+
+    #for actual weather, first use GeoPy library to convert the address to coordinates
+    geolocator = Nominatim(user_agent="Energy Forecaster")
+    location = geolocator.geocode(address)
+    lat = location.latitude
+    lon = location.longitude
+    print("Latitude: " + str(lat) + "\nLongitude: " + str(lon))
+
+    #Now, use Openmeteo (weather API) to grab weather info on that location.
+    #First set up the client. The documentation says to do it with cache and retry on error, and I won't question that.
+    cache_session = requests_cache.CachedSession('.cache', expire_after=3600)
+    retry_session = retry(cache_session, retries=5, backoff_factor=0.2)
+    openmeteo = openmeteo_requests.Client(session=retry_session)
+
+    #get the start and end dates as the first and final timestamp in the dataframe.
+    #Openmeteo wants 'year-month-day' format, so reduce the dates to these.
+    start = DataFrame['Timestamp'].min().strftime('%Y-%m-%d')
+    end = DataFrame['Timestamp'].max().strftime('%Y-%m-%d')
+
+    url = "https://archive-api.open-meteo.com/v1/archive"
+    params = {
+        "latitude": lat,
+        "longitude": lon,
+        "start_date": start,
+        "end_date": end,
+        "hourly": ["temperature_2m","relative_humidity_2m"],
+        "timezone": "auto"
+    }
+    responses = openmeteo.weather_api(url, params=params)
+    response = responses[0]
+
+    hourly = response.Hourly()
+
+    Weatherdata = {
+        "Temperature": hourly.Variables(0).ValuesAsNumpy(),
+        "Humidity": hourly.Variables(1).ValuesAsNumpy()
+    }
+    littleDF = pd.DataFrame(Weatherdata)
+    DataFrame = pd.concat([DataFrame, littleDF], axis=1)
+
     DataFrame['SquareFootage'] = squareFootage
     DataFrame['Occupancy'] = Occupancy
     DataFrame['HVACUsage'] = HVACusage
@@ -309,6 +348,9 @@ def GenerateBuildingDataframe(squareFootage, Occupancy, HVACusage, LightingUsage
 
     #preprocess
     DataFrame = preprocessDataset(DataFrame,3,True)
+
+    #for debugging purposes
+    DataFrame.to_csv("Data.csv")
 
     return DataFrame
 
@@ -475,6 +517,7 @@ def main():
             input("\nPress Enter to continue...")
 
         elif choice == '6':
+            address = input("Please input building address: ")
             print("enter building parameters: ")
             #weather/humidity data will be using filler values for now.
             squareFootage = input("Please input buildings square footage: ")
@@ -494,7 +537,7 @@ def main():
                 renewable = 26
 
             #holidays will be set to all 'no' for now.
-            DataFrame = GenerateBuildingDataframe(squareFootage,Occupancy,HVACusage,LightingUsage,renewable)
+            DataFrame = GenerateBuildingDataframe(squareFootage,Occupancy,HVACusage,LightingUsage,renewable,address)
             MetaForecast = Forecast(DataFrame,DecisionTree, GRU, Meta, MinMaxScalerX, MinMaxScalerY, columns)
 
             plt.figure(figsize=(15, 6))
