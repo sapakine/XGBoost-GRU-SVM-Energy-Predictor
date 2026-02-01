@@ -23,12 +23,19 @@ Meta = None
 def preprocessDataset(data: pd.DataFrame, window: int = 12, WeekendToggle: bool = True) -> pd.DataFrame:
     data = data.copy()
 
+    if 'HVACUsage' in data.columns and data['HVACUsage'].dtype == 'object':
+        data['HVACUsage'] = data['HVACUsage'].replace({'Off': 0, 'On': 1})
+    if 'LightingUsage' in data.columns and data['LightingUsage'].dtype == 'object':
+        data['LightingUsage'] = data['LightingUsage'].replace({'Off': 0, 'On': 1})
+
     # Smooth columns with numbers
     numeric_cols = data.select_dtypes(include=[np.number]).columns
-    for col in numeric_cols:
-        filled = data[col].bfill()
-        smoothed = filled.rolling(window=window, center=True, min_periods=1).mean()
-        data[col] = smoothed.fillna(filled)
+    ColumnsToSmooth = ['Temperature', 'Humidity', 'RenewableEnergy', 'EnergyConsumption']
+    for col in ColumnsToSmooth:
+        if col in data.columns:
+            filled = data[col].bfill()
+            smoothed = filled.rolling(window=window, center=True, min_periods=1).mean()
+            data[col] = smoothed.fillna(filled)
 
     # decision tree can't see the past like GRU can. solution? add columns with values shifted back by one.
     def shiftrow(ColumnName: str, df: pd.DataFrame) -> pd.DataFrame:
@@ -50,8 +57,11 @@ def preprocessDataset(data: pd.DataFrame, window: int = 12, WeekendToggle: bool 
         data[colname] = pd.to_numeric(data[colname], errors='coerce')
         data[colname] = data[colname].fillna(0).astype(int)
 
-    WordsToData('HVACUsage', {'Off': 0, 'On': 1})
-    WordsToData('LightingUsage', {'Off': 0, 'On': 1})
+    #check if the data is numeric or not (writing these if statements is easier than rewriting some of the later logic in this code, I forgot its initially stored as 'Off' and 'On' in the dataset.)
+    if not isinstance(data['HVACUsage'].iloc[0], (int, np.integer)):
+        WordsToData('HVACUsage', {'Off': 0, 'On': 1})
+    if not isinstance(data['LightingUsage'].iloc[0], (int, np.integer)):
+        WordsToData('LightingUsage', {'Off': 0, 'On': 1})
     WordsToData('Holiday', {'No': 0, 'Yes': 1})
     #WordsToData('holidayType', {'No Holiday': 1, 'Country Holiday': 0, 'Term 1 Holiday' : 0, 'Term 2 Holiday': 0, 'Term 3 Holiday' : 0, 'Term 4 Holiday' : 0})
     #WordsToData('season', {'Summer': 0,'Autumn': 1, 'Spring': 2, 'Winter': 3})
@@ -293,8 +303,7 @@ def trainMetaLearner(ensDF):
 
     return MetaModel
 
-def GenerateBuildingDataframe(squareFootage, Occupancy, HVACusage, LightingUsage, renewable, address):
-    #8760 periods = 1 year.
+def GenerateBuildingDataframe(squareFootage, Occupancy, LightingUsage, renewable, address, OperatingHoursExist, HVACexists, OperatingHoursStart = None, OperatingHoursEnd = None, HVACconstant = None, HVAClower = None, HVACupper = None):    #8760 periods = 1 year.
     dates = pd.date_range(start='2025-01-01 00:00:00', periods=8760, freq='h')
     DataFrame = pd.DataFrame({'Timestamp': dates})
 
@@ -322,7 +331,7 @@ def GenerateBuildingDataframe(squareFootage, Occupancy, HVACusage, LightingUsage
         "longitude": lon,
         "start_date": start,
         "end_date": end,
-        "hourly": ["temperature_2m","relative_humidity_2m"],
+        "hourly": ["temperature_2m","relative_humidity_2m","is_day"],
         "timezone": "auto"
     }
     responses = openmeteo.weather_api(url, params=params)
@@ -332,15 +341,38 @@ def GenerateBuildingDataframe(squareFootage, Occupancy, HVACusage, LightingUsage
 
     Weatherdata = {
         "Temperature": hourly.Variables(0).ValuesAsNumpy(),
-        "Humidity": hourly.Variables(1).ValuesAsNumpy()
+        "Humidity": hourly.Variables(1).ValuesAsNumpy(),
+        #flip the day values by subtracting them from 1.
+        "is_day": 1 - hourly.Variables(2).ValuesAsNumpy()
     }
     littleDF = pd.DataFrame(Weatherdata)
+    littleDF['Occupancy'] = Occupancy
+    #lighting based on daylight hours + operating hours. If 24/7, lighting is just constant.
+    littleDF = littleDF.rename(columns={"is_day": "LightingUsage"})
+    if OperatingHoursExist == 'n':
+        OperatingHoursStart = int(OperatingHoursStart)
+        OperatingHoursEnd = int(OperatingHoursEnd)
+        hours = DataFrame['Timestamp'].dt.hour
+        #find the timestamps that fit operating hours (accounting for hours crossing over midnight)
+        if OperatingHoursStart < OperatingHoursEnd:
+            operating = (hours >= OperatingHoursStart) & (hours < OperatingHoursEnd)
+        else:
+            operating = (hours >= OperatingHoursStart) | (hours < OperatingHoursEnd)
+
+        littleDF.loc[~operating, ['LightingUsage', 'Occupancy']] = 0
+        if HVACexists == 'y':
+            littleDF['HVACUsage'] = 1
+            if HVACconstant == 'n':
+                littleDF.loc[~operating, 'HVACUsage'] = 0
+                overheat = littleDF['Temperature'] > int(HVACupper)
+                overcool = littleDF['Temperature'] < int(HVAClower)
+                littleDF.loc[~(overheat | overcool), 'HVACUsage'] = 0
+
+    if LightingUsage != 'n':
+        littleDF['LightingUsage'] = 1
     DataFrame = pd.concat([DataFrame, littleDF], axis=1)
 
     DataFrame['SquareFootage'] = squareFootage
-    DataFrame['Occupancy'] = Occupancy
-    DataFrame['HVACUsage'] = HVACusage
-    DataFrame['LightingUsage'] = LightingUsage
     DataFrame['RenewableEnergy'] = renewable
     DataFrame['DayOfWeek'] = DataFrame['Timestamp'].dt.day_name()
     DataFrame['Holiday'] = 'No'
@@ -517,13 +549,39 @@ def main():
             input("\nPress Enter to continue...")
 
         elif choice == '6':
-            address = input("Please input building address: ")
-            print("enter building parameters: ")
-            #weather/humidity data will be using filler values for now.
-            squareFootage = input("Please input buildings square footage: ")
-            Occupancy = input("Please input buildings occupancy: ")
-            HVACusage = input("Please input HVAC usage (On/Off): ")
-            LightingUsage = input("Please input lighting usage (On/Off): ")
+            params = {}
+            print("----------------BUILDING INPUT MENU----------------")
+            print("Buildings physical location/specs: ")
+            print("--------------------------------")
+            params['address'] = input("Please input building address: ")
+            params['squareFootage'] = input("Please input buildings square footage: ")
+            print("--------------------------------")
+            print("Human specs:")
+            print("--------------------------------")
+            print("Please input special holidays: (non functional for now, probably need a calender for this)")
+            params['Occupancy'] = input("Please input buildings occupancy: ")
+            OperatingHoursExist = input("Does your building operate/is occupied 24/7? [y/n]: ")
+            params['OperatingHoursExist'] = OperatingHoursExist
+            if OperatingHoursExist == "y":
+                print("(Oppertunity with a GUI here to allow some interaction to show what percentage of workforce is at night etc.)")
+            else:
+                params['OperatingHoursStart'] = input("please input operating hours start: (0-23)")
+                params['OperatingHoursEnd'] = input("please input operating hours end: (0-23)")
+            print("--------------------------------")
+            print("Direct Energy Specs:")
+            print("--------------------------------")
+            HVACexists = input("Does your building have HVAC?: (y/n): ")
+            params['HVACexists'] = HVACexists
+            if HVACexists == "y":
+                HVACconstant = input("Does your building have constant HVAC usage? (y/n): ")
+                params['HVACconstant'] = HVACconstant
+                if HVACconstant == "n":
+                    print("Please input the upper and lower tempurature bounds for HVAC use: (input 'x' for auto values)")
+                    params['HVAClower'] = input("What is the lower tempurature bound?: ")
+                    params['HVACupper'] = input("What is the upper tempurature bound?: ")
+                    print("Please select any months of the year where HVAC is not utilised: (non functional for now, probably need a calender for this)")
+
+            params['LightingUsage'] = input("Does your building require constant lighting usage, even outside operating hours? (y/n): ")
             renewable = input("Please input the rough contribution of renewable energy as a percentage. If this is unknown, please input 'x': ")
             if renewable == 'x':
                 #okay, so this is a bit contentious. I have checked the dataset, and am not 100% certain what this means exactly.
@@ -535,9 +593,11 @@ def main():
                 #This number falls in-line with the upper values in the generated dataset, but I fear may be highly skewed as schoolbuildings impact on these statistics are negligible compared to
                 #factories, for example, which greatly skew the dataset. For now, I will leave it at 26, but this should be reviewed and a better figure found for an average if possible.
                 renewable = 26
-
+            print("--------------------------------")
+            params['renewable'] = renewable
             #holidays will be set to all 'no' for now.
-            DataFrame = GenerateBuildingDataframe(squareFootage,Occupancy,HVACusage,LightingUsage,renewable,address)
+            #Hey Gemini! its this function call on the next line I'm talking about, 'GenerateBuildingDataframe...'
+            DataFrame = GenerateBuildingDataframe(**params)
             MetaForecast = Forecast(DataFrame,DecisionTree, GRU, Meta, MinMaxScalerX, MinMaxScalerY, columns)
 
             plt.figure(figsize=(15, 6))
