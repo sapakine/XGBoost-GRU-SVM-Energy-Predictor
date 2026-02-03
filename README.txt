@@ -1,0 +1,1 @@
+there has been an error with urllib3 requests on the university machines. My code works, if you run into this please force reinstall urllib3 requests and it should run.

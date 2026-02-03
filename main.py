@@ -43,7 +43,6 @@ def preprocessDataset(data: pd.DataFrame, window: int = 12, WeekendToggle: bool 
         for i in shift:
             ColName = f"{ColumnName}Shifted{i}"
             df[ColName] = df[ColumnName].shift(i)
-        df = df.dropna().reset_index(drop=True)
         return df
 
     data = shiftrow("Temperature", data)
@@ -303,8 +302,8 @@ def trainMetaLearner(ensDF):
 
     return MetaModel
 
-def GenerateBuildingDataframe(squareFootage, Occupancy, LightingUsage, renewable, address, OperatingHoursExist, HVACexists, OperatingHoursStart = None, OperatingHoursEnd = None, HVACconstant = None, HVAClower = None, HVACupper = None):    #8760 periods = 1 year.
-    dates = pd.date_range(start='2025-01-01 00:00:00', periods=8760, freq='h')
+def GenerateBuildingDataframe(Time,squareFootage, Occupancy, LightingUsage, renewable, address, OperatingHoursExist, HVACexists, OperatingHoursStart = None, OperatingHoursEnd = None, HVACconstant = None, HVAClower = None, HVACupper = None):    #8760 periods = 1 year.
+    dates = pd.date_range(start='2025-01-01 00:00:00', periods=Time, freq='h')
     DataFrame = pd.DataFrame({'Timestamp': dates})
 
     #for actual weather, first use GeoPy library to convert the address to coordinates
@@ -339,16 +338,18 @@ def GenerateBuildingDataframe(squareFootage, Occupancy, LightingUsage, renewable
 
     hourly = response.Hourly()
 
-    Weatherdata = {
+    Weatherdata = pd.DataFrame({
         "Temperature": hourly.Variables(0).ValuesAsNumpy(),
         "Humidity": hourly.Variables(1).ValuesAsNumpy(),
         #flip the day values by subtracting them from 1.
         "is_day": 1 - hourly.Variables(2).ValuesAsNumpy()
-    }
-    littleDF = pd.DataFrame(Weatherdata)
-    littleDF['Occupancy'] = Occupancy
+    })
+    Weatherdata = Weatherdata.iloc[:len(DataFrame)]
+    DataFrame = pd.concat([Weatherdata,DataFrame], axis=1)
+    DataFrame['Occupancy'] = Occupancy
     #lighting based on daylight hours + operating hours. If 24/7, lighting is just constant.
-    littleDF = littleDF.rename(columns={"is_day": "LightingUsage"})
+    DataFrame = DataFrame.rename(columns={"is_day": "LightingUsage"})
+    DataFrame['HVACUsage'] = 0
     if OperatingHoursExist == 'n':
         OperatingHoursStart = int(OperatingHoursStart)
         OperatingHoursEnd = int(OperatingHoursEnd)
@@ -359,18 +360,17 @@ def GenerateBuildingDataframe(squareFootage, Occupancy, LightingUsage, renewable
         else:
             operating = (hours >= OperatingHoursStart) | (hours < OperatingHoursEnd)
 
-        littleDF.loc[~operating, ['LightingUsage', 'Occupancy']] = 0
+        DataFrame.loc[~operating, ['LightingUsage', 'Occupancy']] = 0
         if HVACexists == 'y':
-            littleDF['HVACUsage'] = 1
+            DataFrame['HVACUsage'] = 1
             if HVACconstant == 'n':
-                littleDF.loc[~operating, 'HVACUsage'] = 0
-                overheat = littleDF['Temperature'] > int(HVACupper)
-                overcool = littleDF['Temperature'] < int(HVAClower)
-                littleDF.loc[~(overheat | overcool), 'HVACUsage'] = 0
+                DataFrame.loc[~operating, 'HVACUsage'] = 0
+                overheat = DataFrame['Temperature'] > int(HVACupper)
+                overcool = DataFrame['Temperature'] < int(HVAClower)
+                DataFrame.loc[~(overheat | overcool), 'HVACUsage'] = 0
 
     if LightingUsage != 'n':
-        littleDF['LightingUsage'] = 1
-    DataFrame = pd.concat([DataFrame, littleDF], axis=1)
+        DataFrame['LightingUsage'] = 1
 
     DataFrame['SquareFootage'] = squareFootage
     DataFrame['RenewableEnergy'] = renewable
@@ -386,36 +386,53 @@ def GenerateBuildingDataframe(squareFootage, Occupancy, LightingUsage, renewable
 
     return DataFrame
 
-def Forecast(DataFrame, DecisionTree, GRU, Meta, MinMaxScalerX, MinMaxScalerY, columns):
-    Xforecast = DataFrame[columns]
-    XscaledArray = MinMaxScalerX.transform(Xforecast)
-    #the model is very picky about having labelled data, so convert to a dataframe w the column names
-    Xscaled = pd.DataFrame(XscaledArray, columns=columns)
+def Forecast(DataFrame, DecisionTree, GRU, Meta, MinMaxScalerX, MinMaxScalerY, columns,Ytrain):
+    DF = DataFrame.copy()
+    #store the predictions in an array because dataframes are too slow for the scale of this.
+    #initialise the array with mean values of tempurature from training dataset. functionally this only really affects the first value.
+    #if set to 0, the AI will assume that in one hour its gone from zero to a really high number and will give a bad prediction which is why the mean is used.
+    predictions = np.full(len(DF), Ytrain.mean())
+    #this is much slower than doing everything in a batch like before, but allows the shifted values to be stored which is important for the models.
+    for i in range(24, len(DF)):
+        #fill in shifted columns with previous predictions.
+        if i - 1 >= 0:
+            DF.at[i, 'EnergyConsumptionShifted1'] = predictions[i - 1]
 
-    #ridge needs input from GRU and DecisionTree to make a prediction.
-    #first make sequences for the GRU (code taken from my main function, same process but without Y)
-    samples = 24
-    Xsequences = []
-    for i in range(len(Xscaled) - samples):
-        Xsequences.append(Xscaled[i:(i + samples)])
-    Xsequences = np.array(Xsequences)
+        elif i - 2 >= 0:
+            DF.at[i, 'EnergyConsumptionShifted2'] = predictions[i - 2]
 
-    #Now predict
-    GRUprediction = GRU.predict(Xsequences)
-    DecisionTreeprediction = DecisionTree.predict(Xscaled)
+        elif i - 12 >= 0:
+            DF.at[i, 'EnergyConsumptionShifted12'] = predictions[i - 12]
 
-    #Now scale
-    GRUprediction = MinMaxScalerY.inverse_transform(GRUprediction).flatten()
-    DecisionTreePrediction = MinMaxScalerY.inverse_transform((DecisionTreeprediction).reshape(-1,1)).flatten()
+        elif i - 24 >= 0:
+            DF.at[i, 'EnergyConsumptionShifted24'] = predictions[i - 24]
 
-    #just like before, alignment issues with GRU and decision tree. align them by cutting 24 off of the decision tree.
-    DecisionTreePrediction = DecisionTreePrediction[samples:]
+        #grab the current row + the GRU window
+        Current = DF.iloc[[i]][columns]
+        GRUWindow = DF.iloc[i-23:i+1][columns]
+        Current = MinMaxScalerX.transform(Current)
+        GRUWindow = MinMaxScalerX.transform(GRUWindow)
+        GRUWindow = GRUWindow.reshape(1,24, len(columns))
 
-    #Now, finally, the meta learner can be used
-    Input = pd.DataFrame({'DecisionTree': DecisionTreePrediction,'GRU': GRUprediction})
-    Forecast = Meta.predict(Input)
+        #now predict
+        GRUprediction = GRU.predict(GRUWindow)
+        #decision tree is fussy about column names, so quickly convert to a dataframe
+        DecisionTreeDF = pd.DataFrame(MinMaxScalerX.transform(Current), columns=columns)
+        DecisionTreePrediction = DecisionTree.predict(DecisionTreeDF)
 
-    return Forecast.flatten()
+        #inverse transform back to normal
+        GRUprediction = MinMaxScalerY.inverse_transform(GRUprediction)[0][0]
+        DecisionTreePrediction = MinMaxScalerY.inverse_transform(DecisionTreePrediction.reshape(-1,1))[0][0]
+
+        #now give that to the Meta Learner
+        Input = pd.DataFrame({'DecisionTree': [DecisionTreePrediction], 'GRU': [GRUprediction]})
+        Forecast = Meta.predict(Input)[0]
+
+        #store it so future predictions can be based on it, and reiterate
+        predictions[i] = Forecast
+    
+    #the first 24 hours are temp so just throw them away. throw away the next day of data too to give the predictions time to settle.
+    return predictions[49:]
 
 def main():
     # Load raw data
@@ -576,7 +593,7 @@ def main():
                 HVACconstant = input("Does your building have constant HVAC usage? (y/n): ")
                 params['HVACconstant'] = HVACconstant
                 if HVACconstant == "n":
-                    print("Please input the upper and lower tempurature bounds for HVAC use: (input 'x' for auto values)")
+                    print("Please input the upper and lower tempurature bounds for HVAC use:")
                     params['HVAClower'] = input("What is the lower tempurature bound?: ")
                     params['HVACupper'] = input("What is the upper tempurature bound?: ")
                     print("Please select any months of the year where HVAC is not utilised: (non functional for now, probably need a calender for this)")
@@ -595,15 +612,44 @@ def main():
                 renewable = 26
             print("--------------------------------")
             params['renewable'] = renewable
+            TimeInput = input("Please input length of time you would like to predict for: (1: 1 week, 2: 2 weeks, 3: 1 month, 4: 3 months, 5: 6 months, 6: 1 year): ")
+            #timeloss = hours dropped because of AI shenanigans.
+            TimeLoss = 49
+            if TimeInput == "1":
+                Time = 168 + TimeLoss
+            elif TimeInput == "2":
+                Time = 336 + TimeLoss
+            elif TimeInput == "3":
+                Time = 731 + TimeLoss
+            elif TimeInput == "4":
+                Time = 2192 + TimeLoss
+            elif TimeInput == "5":
+                Time = 4383 + TimeLoss
+            elif TimeInput == "6":
+                Time = 8766 + TimeLoss
+            params["Time"] = Time
             #holidays will be set to all 'no' for now.
-            #Hey Gemini! its this function call on the next line I'm talking about, 'GenerateBuildingDataframe...'
             DataFrame = GenerateBuildingDataframe(**params)
-            MetaForecast = Forecast(DataFrame,DecisionTree, GRU, Meta, MinMaxScalerX, MinMaxScalerY, columns)
-
+            MetaForecast = Forecast(DataFrame,DecisionTree, GRU, Meta, MinMaxScalerX, MinMaxScalerY, columns,Ytrain)
+            PlottableForecast = pd.Series(MetaForecast)
             plt.figure(figsize=(15, 6))
-            plt.plot(MetaForecast)
+            plt.plot(PlottableForecast,alpha=0.2, color='blue', label='Hourly consumption')
+            plt.plot(PlottableForecast.rolling(window=168).mean(), color='red', linewidth=2, label='Weekly average')
             plt.ylabel("Energy Consumption (kWh)")
-            plt.xlabel("One year (Jan-December)")
+            if TimeInput == "1":
+                label = "1 Week"
+            elif TimeInput == "2":
+                label = "2 Weeks"
+            elif TimeInput == "3":
+                label = "1 Month"
+            elif TimeInput == "4":
+                label = "3 Months"
+            elif TimeInput == "5":
+                label = "6 Months"
+            elif TimeInput == "6":
+                label = "1 Year"
+
+            plt.xlabel(label)
             plt.show()
 
         elif choice == '7':
