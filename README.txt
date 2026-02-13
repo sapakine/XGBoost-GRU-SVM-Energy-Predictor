@@ -1,1 +1,2 @@
 there has been an error with urllib3 requests on the university machines. My code works, if you run into this please force reinstall urllib3 requests and it should run.
+For my own reference, the command to do this is: python -m pip install --user --upgrade --force-reinstall urllib3 requests
