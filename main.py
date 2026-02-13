@@ -1,3 +1,5 @@
+import csv
+
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -129,6 +131,7 @@ def TestingMenu(mse, mae, r2):
             loop = False
         else:
             print("Invalid input. Please try again.")
+        file.close()
 
 def PrintModelPerformance():
     with open('ModelPerformance.txt', 'r') as file:
@@ -302,7 +305,8 @@ def trainMetaLearner(ensDF):
 
     return MetaModel
 
-def GenerateBuildingDataframe(Time,squareFootage, Occupancy, LightingUsage, renewable, address, OperatingHoursExist, HVACexists, OperatingHoursStart = None, OperatingHoursEnd = None, HVACconstant = None, HVAClower = None, HVACupper = None):    #8760 periods = 1 year.
+def GenerateBuildingDataframe(Time,squareFootage, Occupancy, LightingUsage, renewable, address, OperatingHoursExist, HVACexists, OperatingHoursStart = None, OperatingHoursEnd = None, HVACconstant = None, HVAClower = None, HVACupper = None):
+    #8760 periods = 1 year.
     dates = pd.date_range(start='2025-01-01 00:00:00', periods=Time, freq='h')
     DataFrame = pd.DataFrame({'Timestamp': dates})
 
@@ -434,6 +438,63 @@ def Forecast(DataFrame, DecisionTree, GRU, Meta, MinMaxScalerX, MinMaxScalerY, c
     #the first 24 hours are temp so just throw them away. throw away the next day of data too to give the predictions time to settle.
     return predictions[49:]
 
+def WriteCSVHeaders():
+    #just for development, writes headers in the csv
+    with open('BuildingData.csv', 'a', newline='') as file:
+        writer = csv.writer(file)
+        writer.writerow(["HouseID", "squareFootage", "Occupancy", "LightingUsage", "renewable","address", "OperatingHoursExist", "HVACexists", "OperatingHoursStart","OperatingHoursEnd", "HVACconstant", "HVAClower", "HVACupper"])
+
+def writeBuilding(squareFootage, Occupancy, LightingUsage, renewable, address, OperatingHoursExist, HVACexists, OperatingHoursStart = None, OperatingHoursEnd = None, HVACconstant = None, HVAClower = None, HVACupper = None):
+    label = input("please enter a name/label for this building: ")
+    with open('BuildingData.csv', 'a', newline='') as file:
+        writer = csv.writer(file)
+        writer.writerow([label,squareFootage, Occupancy, LightingUsage, renewable, address, OperatingHoursExist, HVACexists, OperatingHoursStart, OperatingHoursEnd, HVACconstant, HVAClower, HVACupper])
+
+def GetBuilding(label):
+    with open('BuildingData.csv', 'r') as file:
+        reader = csv.DictReader(file, delimiter=',')
+        for row in reader:
+            if row['HouseID'] == label:
+                return row
+
+def ListBuildings():
+    #lists all saved buildings, user chooses by index and that buildings data is retrieved.
+    print("\nList of saved buildings:\n============================")
+    count = 0
+    buildings = []
+    with open('BuildingData.csv', 'r') as file:
+        reader = csv.reader(file, delimiter=',')
+        for row in reader:
+            if count == 0:
+                #skip header
+                count += 1
+                continue
+            print("Building number " + str(count) + ':' + row[0])
+            buildings.append(row[0])
+            count += 1
+
+    choice = input("please input the number of the building you want: ")
+    return GetBuilding(buildings[int(choice)-1])
+
+def setTime():
+    TimeInput = input(
+        "Please input length of time you would like to predict for: (1: 1 week, 2: 2 weeks, 3: 1 month, 4: 3 months, 5: 6 months, 6: 1 year): ")
+    # timeloss = hours dropped because of AI shenanigans.
+    TimeLoss = 49
+    if TimeInput == "1":
+        Time = 168 + TimeLoss
+    elif TimeInput == "2":
+        Time = 336 + TimeLoss
+    elif TimeInput == "3":
+        Time = 731 + TimeLoss
+    elif TimeInput == "4":
+        Time = 2192 + TimeLoss
+    elif TimeInput == "5":
+        Time = 4383 + TimeLoss
+    elif TimeInput == "6":
+        Time = 8766 + TimeLoss
+    return Time
+
 def main():
     # Load raw data
     raw = pd.read_csv("archive/Energy_consumption.csv")
@@ -494,10 +555,11 @@ def main():
         print("3. View model performance metrics")
         print("4. View current contents of ensemble Dataset")
         print("5. Train and evaluate Meta Learner")
-        print("6. Forecast energy usage of a building")
-        print("7. Exit")
+        print("6. Forecast energy usage of a new building")
+        print("7. Forecast energy usage of an existing building")
+        print("8. Exit")
 
-        choice = input("Enter your choice (1-7): ").strip()
+        choice = input("Enter your choice (1-8): ").strip()
         if choice == '1':
             model, mse, mae, r2 = trainDecisionTree(Xtrain, Ytrain, Xtest, Ytest)
             DecisionTree = model
@@ -612,22 +674,11 @@ def main():
                 renewable = 26
             print("--------------------------------")
             params['renewable'] = renewable
-            TimeInput = input("Please input length of time you would like to predict for: (1: 1 week, 2: 2 weeks, 3: 1 month, 4: 3 months, 5: 6 months, 6: 1 year): ")
-            #timeloss = hours dropped because of AI shenanigans.
-            TimeLoss = 49
-            if TimeInput == "1":
-                Time = 168 + TimeLoss
-            elif TimeInput == "2":
-                Time = 336 + TimeLoss
-            elif TimeInput == "3":
-                Time = 731 + TimeLoss
-            elif TimeInput == "4":
-                Time = 2192 + TimeLoss
-            elif TimeInput == "5":
-                Time = 4383 + TimeLoss
-            elif TimeInput == "6":
-                Time = 8766 + TimeLoss
-            params["Time"] = Time
+            choice = input("do you want to save this building? [y/n]: ")
+            if choice == "y":
+                #WriteCSVHeaders()
+                writeBuilding(**params)
+            params["Time"] = setTime()
             #holidays will be set to all 'no' for now.
             DataFrame = GenerateBuildingDataframe(**params)
             MetaForecast = Forecast(DataFrame,DecisionTree, GRU, Meta, MinMaxScalerX, MinMaxScalerY, columns,Ytrain)
@@ -636,23 +687,37 @@ def main():
             plt.plot(PlottableForecast,alpha=0.2, color='blue', label='Hourly consumption')
             plt.plot(PlottableForecast.rolling(window=168).mean(), color='red', linewidth=2, label='Weekly average')
             plt.ylabel("Energy Consumption (kWh)")
-            if TimeInput == "1":
-                label = "1 Week"
-            elif TimeInput == "2":
-                label = "2 Weeks"
-            elif TimeInput == "3":
-                label = "1 Month"
-            elif TimeInput == "4":
-                label = "3 Months"
-            elif TimeInput == "5":
-                label = "6 Months"
-            elif TimeInput == "6":
-                label = "1 Year"
-
-            plt.xlabel(label)
             plt.show()
 
         elif choice == '7':
+            Building = ListBuildings()
+            params = {}
+            params['squareFootage'] = float(Building['squareFootage'])
+            params['Occupancy'] = int(Building['Occupancy'])
+            params['LightingUsage'] = Building['LightingUsage']
+            params['renewable'] = float(Building['renewable'])
+            params['address'] = Building['address']
+            params['OperatingHoursExist'] = Building['OperatingHoursExist']
+            params['HVACexists'] = Building['HVACexists']
+            if params['OperatingHoursExist'] == "n":
+                params['OperatingHoursStart'] = int(Building['OperatingHoursStart'])
+                params['OperatingHoursEnd'] = int(Building['OperatingHoursEnd'])
+            if params['HVACexists'] == "y":
+                params['HVACconstant'] = Building['HVACconstant']
+                if params['HVACconstant'] == "n":
+                    params['HVAClower'] = int(Building['HVAClower'])
+                    params['HVACupper'] = int(Building['HVACupper'])
+            params["Time"] = setTime()
+            DataFrame = GenerateBuildingDataframe(**params)
+            MetaForecast = Forecast(DataFrame, DecisionTree, GRU, Meta, MinMaxScalerX, MinMaxScalerY, columns, Ytrain)
+            PlottableForecast = pd.Series(MetaForecast)
+            plt.figure(figsize=(15, 6))
+            plt.plot(PlottableForecast, alpha=0.2, color='blue', label='Hourly consumption')
+            plt.plot(PlottableForecast.rolling(window=168).mean(), color='red', linewidth=2, label='Weekly average')
+            plt.ylabel("Energy Consumption (kWh)")
+            plt.show()
+
+        elif choice == '8':
             print("Exiting...")
             break
         else:
