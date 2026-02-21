@@ -1,12 +1,11 @@
 import csv
-
+import xgboost
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from sklearn import preprocessing
 from sklearn.linear_model import Ridge
 from sklearn.model_selection import train_test_split, GridSearchCV, TimeSeriesSplit
-from sklearn.tree import DecisionTreeRegressor
 from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
 import tensorflow.keras
 from tensorflow.keras import layers
@@ -18,7 +17,7 @@ from retry_requests import retry
 ModelPerformanceFilePath = "ModelPerformance.csv"
 
 #The Models
-DecisionTree = None
+XGBoost = None
 GRU = None
 Meta = None
 
@@ -45,6 +44,7 @@ def preprocessDataset(data: pd.DataFrame, window: int = 12, WeekendToggle: bool 
         for i in shift:
             ColName = f"{ColumnName}Shifted{i}"
             df[ColName] = df[ColumnName].shift(i)
+        df = df.dropna().reset_index(drop=True)
         return df
 
     data = shiftrow("Temperature", data)
@@ -173,16 +173,20 @@ def PrintModelPerformance():
         print("Model ID: ", model[0], ", MSE: ", model[1], ", MAE: ", model[2], ", R2: ", model[3])
     print("-----------------------------")
 
-def trainDecisionTree(Xtrain, Ytrain, Xtest, Ytest):
-    print("\nTraining Decision Tree model...")
+def trainXGBoost(Xtrain, Ytrain, Xtest, Ytest):
+    print("\nTraining XGBoost model...")
 
     choice = input("Would you like to grid search parameters? [y/n]: ")
     if choice == 'y':
-        model = DecisionTreeRegressor(random_state=42)
+        model = xgboost.XGBRegressor(objective='reg:squarederror',random_state=42)
 
-        GridSearchGrid = {'max_depth': [5, 10, 15, 20, None],
-                          'min_samples_split': [2, 5, 10],
-                          'min_samples_leaf': [1, 2, 4]}
+        GridSearchGrid = {
+            'n_estimators': [100,200,500],
+            'learning_rate': [0.01,0.05,0.1],
+            'max_depth': [3,4,5,6],
+            'reg_lambda': [1,10],
+            'reg_alpha': [0, 1]
+        }
 
         Split = TimeSeriesSplit(n_splits=5)
 
@@ -198,7 +202,7 @@ def trainDecisionTree(Xtrain, Ytrain, Xtest, Ytest):
         print("\nBest Parameters: " + str(Search.best_params_))
 
     else:
-        model = DecisionTreeRegressor(max_depth=5, min_samples_leaf=4, min_samples_split=2,random_state=42)
+        model = xgboost.XGBRegressor(objective='reg:squarederror',random_state=42, learning_rate = 0.05, max_depth = 3, n_estimators = 200, reg_alpha = 0, reg_lambda = 1)
         model.fit(Xtrain, Ytrain)
 
     predictions = model.predict(Xtest)
@@ -272,7 +276,7 @@ def plotPredictionsvsReal(truey, predy):
     plt.show()
 
 def trainMetaLearner(ensDF):
-    X = ensDF[['DecisionTree','GRU']]
+    X = ensDF[['XGBoost','GRU']]
     Y = ensDF[['Actual']]
     Xtrain, Xtest, Ytrain, Ytest = train_test_split(X, Y, test_size=0.2, random_state=42)
 
@@ -390,7 +394,7 @@ def GenerateBuildingDataframe(Time,squareFootage, Occupancy, LightingUsage, rene
 
     return DataFrame
 
-def Forecast(DataFrame, DecisionTree, GRU, Meta, MinMaxScalerX, MinMaxScalerY, columns,Ytrain):
+def Forecast(DataFrame, XGBoost, GRU, Meta, MinMaxScalerX, MinMaxScalerY, columns, Ytrain):
     DF = DataFrame.copy()
     #store the predictions in an array because dataframes are too slow for the scale of this.
     #initialise the array with mean values of tempurature from training dataset. functionally this only really affects the first value.
@@ -421,15 +425,15 @@ def Forecast(DataFrame, DecisionTree, GRU, Meta, MinMaxScalerX, MinMaxScalerY, c
         #now predict
         GRUprediction = GRU.predict(GRUWindow)
         #decision tree is fussy about column names, so quickly convert to a dataframe
-        DecisionTreeDF = pd.DataFrame(MinMaxScalerX.transform(Current), columns=columns)
-        DecisionTreePrediction = DecisionTree.predict(DecisionTreeDF)
+        XGBoostDF = pd.DataFrame(MinMaxScalerX.transform(Current), columns=columns)
+        XGBoostPrediction = XGBoost.predict(XGBoostDF)
 
         #inverse transform back to normal
         GRUprediction = MinMaxScalerY.inverse_transform(GRUprediction)[0][0]
-        DecisionTreePrediction = MinMaxScalerY.inverse_transform(DecisionTreePrediction.reshape(-1,1))[0][0]
+        XGBoostPrediction = MinMaxScalerY.inverse_transform(XGBoostPrediction.reshape(-1,1))[0][0]
 
         #now give that to the Meta Learner
-        Input = pd.DataFrame({'DecisionTree': [DecisionTreePrediction], 'GRU': [GRUprediction]})
+        Input = pd.DataFrame({'XGBoost': [XGBoostPrediction], 'GRU': [GRUprediction]})
         Forecast = Meta.predict(Input)[0]
 
         #store it so future predictions can be based on it, and reiterate
@@ -545,12 +549,12 @@ def main():
     ensDF = pd.DataFrame()
     #add the test data to the ensDF straight away. we scale it now to fit the other data.
     ensDF['Actual'] = MinMaxScalerY.inverse_transform(Ytest.reshape(-1, 1)).flatten()
-    DecisionTreeAdded = False
+    XGBoostAdded = False
     GRUAdded = False
 
     while True:
         print("\n=== Energy Consumption Prediction Model ===")
-        print("1. Train and evaluate Decision Tree model")
+        print("1. Train and evaluate XGBoost model")
         print("2. Train and evaluate GRU model")
         print("3. View model performance metrics")
         print("4. View current contents of ensemble Dataset")
@@ -561,13 +565,13 @@ def main():
 
         choice = input("Enter your choice (1-8): ").strip()
         if choice == '1':
-            model, mse, mae, r2 = trainDecisionTree(Xtrain, Ytrain, Xtest, Ytest)
-            DecisionTree = model
+            model, mse, mae, r2 = trainXGBoost(Xtrain, Ytrain, Xtest, Ytest)
+            XGboost = model
             print(ensDF)
             predictions = model.predict(Xtest)
-            print(f"\nDecision Tree Results:\nMSE: {mse:.4f}\nMAE: {mae:.4f}\nR²: {r2:.4f}")
+            print(f"\nXGBoost Results:\nMSE: {mse:.4f}\nMAE: {mae:.4f}\nR²: {r2:.4f}")
             if hasattr(model, 'feature_importances_'):
-                choice = input("would you like to see decision tree analasis of variables' importance in the dataset? (y/n, no error checking): ")
+                choice = input("would you like to see XGBoost analasis of variables' importance in the dataset? (y/n, no error checking): ")
                 if choice == "y":
                     plt.figure(figsize=(12, 6))
                     fi = model.feature_importances_
@@ -575,20 +579,20 @@ def main():
                     pos = np.arange(sorted_idx.shape[0]) + .5
                     plt.barh(pos, fi[sorted_idx], align='center')
                     plt.yticks(pos, np.array(Xdf.columns)[sorted_idx])
-                    plt.title('Feature Importance (Decision Tree)')
+                    plt.title('Feature Importance (XGBoost)')
                     plt.tight_layout()
                     plt.show()
             plotPredictionsvsReal(Ytest, predictions)
 
-            if DecisionTreeAdded == False:
-                DecisionTreeAdded = True
+            if XGBoostAdded == False:
+                XGBoostAdded = True
                 #because GRU data is different, if it runs first the dataset will be shorter. to stop a crash, detect and trim the data to fit if this is the case.
                 RescaledPredictions = MinMaxScalerY.inverse_transform(predictions.reshape(-1, 1)).flatten()
                 diff = len(RescaledPredictions) - len(ensDF)
                 if diff == 0:
-                    ensDF['DecisionTree'] = RescaledPredictions
+                    ensDF['XGBoost'] = RescaledPredictions
                 elif diff > 0:
-                    ensDF['DecisionTree'] = RescaledPredictions[diff:]
+                    ensDF['XGBoost'] = RescaledPredictions[diff:]
 
             input("Press Enter to continue...")
 
@@ -681,7 +685,7 @@ def main():
             params["Time"] = setTime()
             #holidays will be set to all 'no' for now.
             DataFrame = GenerateBuildingDataframe(**params)
-            MetaForecast = Forecast(DataFrame,DecisionTree, GRU, Meta, MinMaxScalerX, MinMaxScalerY, columns,Ytrain)
+            MetaForecast = Forecast(DataFrame,XGboost, GRU, Meta, MinMaxScalerX, MinMaxScalerY, columns,Ytrain)
             PlottableForecast = pd.Series(MetaForecast)
             plt.figure(figsize=(15, 6))
             plt.plot(PlottableForecast,alpha=0.2, color='blue', label='Hourly consumption')
@@ -709,7 +713,7 @@ def main():
                     params['HVACupper'] = int(Building['HVACupper'])
             params["Time"] = setTime()
             DataFrame = GenerateBuildingDataframe(**params)
-            MetaForecast = Forecast(DataFrame, DecisionTree, GRU, Meta, MinMaxScalerX, MinMaxScalerY, columns, Ytrain)
+            MetaForecast = Forecast(DataFrame, XGboost, GRU, Meta, MinMaxScalerX, MinMaxScalerY, columns, Ytrain)
             PlottableForecast = pd.Series(MetaForecast)
             plt.figure(figsize=(15, 6))
             plt.plot(PlottableForecast, alpha=0.2, color='blue', label='Hourly consumption')
