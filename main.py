@@ -11,6 +11,7 @@ import tensorflow.keras
 from tensorflow.keras import layers
 from geopy.geocoders import Nominatim
 import openmeteo_requests
+import requests
 import requests_cache
 from retry_requests import retry
 
@@ -23,6 +24,14 @@ Meta = None
 
 def preprocessDataset(data: pd.DataFrame, window: int = 12, WeekendToggle: bool = True) -> pd.DataFrame:
     data = data.copy()
+
+    #add in hours and month columns. dates already exist, but trying to see if the AI will see more of a connection if it's made explicit.
+    data['Timestamp'] = pd.to_datetime(data['Timestamp'])
+    data['Hour'] = data['Timestamp'].dt.hour
+    data['Month'] = data['Timestamp'].dt.month
+    #cyclical encoding (map onto circle) better represents the day cycles.
+    data['HourSin'] = np.sin(2 * np.pi * data['Hour'] / 23.0)
+    data['HourCos'] = np.cos(2 * np.pi * data['Hour'] / 23.0)
 
     if 'HVACUsage' in data.columns and data['HVACUsage'].dtype == 'object':
         data['HVACUsage'] = data['HVACUsage'].replace({'Off': 0, 'On': 1})
@@ -44,7 +53,6 @@ def preprocessDataset(data: pd.DataFrame, window: int = 12, WeekendToggle: bool 
         for i in shift:
             ColName = f"{ColumnName}Shifted{i}"
             df[ColName] = df[ColumnName].shift(i)
-        df = df.dropna().reset_index(drop=True)
         return df
 
     data = shiftrow("Temperature", data)
@@ -406,13 +414,13 @@ def Forecast(DataFrame, XGBoost, GRU, Meta, MinMaxScalerX, MinMaxScalerY, column
         if i - 1 >= 0:
             DF.at[i, 'EnergyConsumptionShifted1'] = predictions[i - 1]
 
-        elif i - 2 >= 0:
+        if i - 2 >= 0:
             DF.at[i, 'EnergyConsumptionShifted2'] = predictions[i - 2]
 
-        elif i - 12 >= 0:
+        if i - 12 >= 0:
             DF.at[i, 'EnergyConsumptionShifted12'] = predictions[i - 12]
 
-        elif i - 24 >= 0:
+        if i - 24 >= 0:
             DF.at[i, 'EnergyConsumptionShifted24'] = predictions[i - 24]
 
         #grab the current row + the GRU window
@@ -484,7 +492,7 @@ def setTime():
     TimeInput = input(
         "Please input length of time you would like to predict for: (1: 1 week, 2: 2 weeks, 3: 1 month, 4: 3 months, 5: 6 months, 6: 1 year): ")
     # timeloss = hours dropped because of AI shenanigans.
-    TimeLoss = 49
+    TimeLoss = 73
     if TimeInput == "1":
         Time = 168 + TimeLoss
     elif TimeInput == "2":
@@ -499,6 +507,23 @@ def setTime():
         Time = 8766 + TimeLoss
     return Time
 
+def ImportCosts(predictions,location):
+    #using the octopus energy cost API (no account needed for energy prices)
+    ProductCode = "AGILE-FLEX-22-11-25"
+    RegionCode = "L"
+    TariffCode = "E-1R-"+ProductCode+"-"+RegionCode
+    response = requests.get("https://api.octopus.energy/v1/products/"+ProductCode+"/electricity-tariffs/"+TariffCode+"/standard-unit-rates/"+"?period_from=2025-01-01T00:00:00Z"+"&period_to=2025-01-31T23:59:59Z")
+    data = response.json()
+    DataDataframe = pd.DataFrame(data['results'])
+    DataDataframe['valid_from'] = pd.to_datetime(DataDataframe['valid_from'])
+    DataDataframe['valid_to'] = pd.to_datetime(DataDataframe['valid_to'])
+    #sort by date because Octopus
+    DataDataframe = DataDataframe.sort_values('valid_from').reset_index(drop=True)
+    #only hourly data needed, so slice out every other row
+    DataDataframe = DataDataframe.iloc[::2].copy()
+
+    return DataDataframe[['valid_from', 'value_inc_vat']]
+
 def main():
     # Load raw data
     raw = pd.read_csv("archive/Energy_consumption.csv")
@@ -512,8 +537,17 @@ def main():
         'HumidityShifted1', 'HumidityShifted2', 'HumidityShifted12', 'HumidityShifted24',
         'RenewableEnergyShifted1', 'RenewableEnergyShifted2', 'RenewableEnergyShifted12', 'RenewableEnergyShifted24',
         'EnergyConsumptionShifted1', 'EnergyConsumptionShifted2', 'EnergyConsumptionShifted12',
-        'EnergyConsumptionShifted24'
+        'EnergyConsumptionShifted24', 'Hour', 'Month', 'HourSin', 'HourCos'
     ]
+
+    #(for no 1+2 shifted temp cols)
+    #columns = ['Temperature', 'Humidity', 'SquareFootage', 'Occupancy', 'HVACUsage',
+    #        'LightingUsage', 'RenewableEnergy', 'DayOfWeek', 'Holiday', 'TemperatureShifted12', 'TemperatureShifted24',
+    #        'HumidityShifted1', 'HumidityShifted2', 'HumidityShifted12', 'HumidityShifted24',
+    #        'RenewableEnergyShifted1', 'RenewableEnergyShifted2', 'RenewableEnergyShifted12', 'RenewableEnergyShifted24', 'EnergyConsumptionShifted12',
+    #        'EnergyConsumptionShifted24', 'Hour', 'Month', 'HourSin', 'HourCos'
+    #]
+
     #columns = ['month','weekday','holidayType','hour','season','term','dayType','schoolDay']
     X = PPData[columns]
     y = PPData['EnergyConsumption'].values.reshape(-1, 1)  # 2D for scaler
@@ -721,9 +755,21 @@ def main():
             plt.ylabel("Energy Consumption (kWh)")
             plt.show()
 
+            pd.DataFrame(MetaForecast).to_csv('forecast.csv', index=False)
+            pd.DataFrame(PlottableForecast).to_csv('plottable.csv', index=False)
+
+            #Analysis stuff
+
+            #analysis 1: Cost
+
+
         elif choice == '8':
             print("Exiting...")
             break
+        elif choice == '9':
+            print("DEBUG: testing price analysis\nTest 1: importing octopus energy prices: ")
+            print(ImportCosts())
+
         else:
             print("Invalid choice. Please try again.")
 
