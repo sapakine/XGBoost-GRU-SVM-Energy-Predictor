@@ -7,6 +7,7 @@ from sklearn import preprocessing
 from sklearn.linear_model import Ridge
 from sklearn.model_selection import train_test_split, GridSearchCV, TimeSeriesSplit
 from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
+from sklearn import svm
 import tensorflow.keras
 from tensorflow.keras import layers
 from geopy.geocoders import Nominatim
@@ -20,6 +21,7 @@ ModelPerformanceFilePath = "ModelPerformance.csv"
 #The Models
 XGBoost = None
 GRU = None
+SVM = None
 Meta = None
 
 def preprocessDataset(data: pd.DataFrame, window: int = 12, WeekendToggle: bool = True) -> pd.DataFrame:
@@ -40,11 +42,15 @@ def preprocessDataset(data: pd.DataFrame, window: int = 12, WeekendToggle: bool 
 
     # Smooth columns with numbers
     numeric_cols = data.select_dtypes(include=[np.number]).columns
-    ColumnsToSmooth = ['Temperature', 'Humidity', 'RenewableEnergy', 'EnergyConsumption']
+    #I was smoothing energy consumption for some reason. No wonder the model couldn't predict energy far beyond the mean.
+    #I've removed it, but am adding in an 'energy trend' column so the AI gets a bit of a hand in predictions.
+    data['EnergyTrend'] = data['EnergyConsumption'].rolling(window=window, center=False, min_periods=1).mean().bfill()
+    ColumnsToSmooth = ['Temperature', 'Humidity', 'RenewableEnergy']
     for col in ColumnsToSmooth:
         if col in data.columns:
             filled = data[col].bfill()
-            smoothed = filled.rolling(window=window, center=True, min_periods=1).mean()
+            #was reviewing for data leaks, and found one! center = True leaks data! changed to center = False.
+            smoothed = filled.rolling(window=window, center=False, min_periods=1).mean()
             data[col] = smoothed.fillna(filled)
 
     # decision tree can't see the past like GRU can. solution? add columns with values shifted back by one.
@@ -59,6 +65,7 @@ def preprocessDataset(data: pd.DataFrame, window: int = 12, WeekendToggle: bool 
     data = shiftrow("Humidity", data)
     data = shiftrow("RenewableEnergy", data)
     data = shiftrow("EnergyConsumption", data)
+    data = shiftrow("EnergyTrend", data)
 
     def WordsToData(colname, mapping):
         data[colname] = data[colname].replace(mapping)
@@ -72,11 +79,6 @@ def preprocessDataset(data: pd.DataFrame, window: int = 12, WeekendToggle: bool 
     if not isinstance(data['LightingUsage'].iloc[0], (int, np.integer)):
         WordsToData('LightingUsage', {'Off': 0, 'On': 1})
     WordsToData('Holiday', {'No': 0, 'Yes': 1})
-    #WordsToData('holidayType', {'No Holiday': 1, 'Country Holiday': 0, 'Term 1 Holiday' : 0, 'Term 2 Holiday': 0, 'Term 3 Holiday' : 0, 'Term 4 Holiday' : 0})
-    #WordsToData('season', {'Summer': 0,'Autumn': 1, 'Spring': 2, 'Winter': 3})
-    #WordsToData('term', {'Out of Term' : 0, 'Term 1' : 1, 'Term 2' : 2, 'Term 3' : 3, 'Term 4' : 4})
-    #WordsToData('dayType', {'Country Holiday': 0, 'Term 1 Holiday' : 0, 'Term 2 Holiday': 0, 'Term 3 Holiday' : 0, 'Term 4 Holiday' : 0, 'Term 1 Weekend': 1, 'Term 2 Weekend': 1, 'Term 3 Weekend': 1, 'Term 4 Weekend': 1, 'Term 1 School Day': 2, 'Term 2 School Day': 2, 'Term 3 School Day': 2, 'Term 4 School Day': 2})
-    #WordsToData('schoolDay', {'no': 0, 'yes': 1})
 
     #weekendtoggle on is always better so this may be redundant, but I will leave it incase its useful on a new dataset.
     if WeekendToggle:
@@ -192,6 +194,8 @@ def trainXGBoost(Xtrain, Ytrain, Xtest, Ytest):
             'n_estimators': [100,200,500],
             'learning_rate': [0.01,0.05,0.1],
             'max_depth': [3,4,5,6],
+            'min_child_weight': [1, 5, 10],
+            'gamma': [0, 0.1, 0.2],
             'reg_lambda': [1,10],
             'reg_alpha': [0, 1]
         }
@@ -210,7 +214,7 @@ def trainXGBoost(Xtrain, Ytrain, Xtest, Ytest):
         print("\nBest Parameters: " + str(Search.best_params_))
 
     else:
-        model = xgboost.XGBRegressor(objective='reg:squarederror',random_state=42, learning_rate = 0.05, max_depth = 3, n_estimators = 200, reg_alpha = 0, reg_lambda = 1)
+        model = xgboost.XGBRegressor(objective='reg:squarederror',random_state=42, learning_rate = 0.05, max_depth = 3, min_child_weight = 10, n_estimators = 500, reg_alpha = 0, reg_lambda = 1)
         model.fit(Xtrain, Ytrain)
 
     predictions = model.predict(Xtest)
@@ -218,7 +222,7 @@ def trainXGBoost(Xtrain, Ytrain, Xtest, Ytest):
     mse = mean_squared_error(Ytest, predictions)
     mae = mean_absolute_error(Ytest, predictions)
     r2 = r2_score(Ytest, predictions)
-    return model, mse, mae, r2
+    return model, mse, mae, r2, predictions
 
 def trainGRU(XtrainSeq, YtrainSeq, XtestSeq, YtestSeq, MinMaxScalerY):
     print("\nTraining GRU model...")
@@ -283,10 +287,48 @@ def plotPredictionsvsReal(truey, predy):
     plt.tight_layout()
     plt.show()
 
+def TrainSVM(Xtrain, Ytrain, Xtest, Ytest):
+    print("\nTraining SVM model...")
+    model = svm.SVR()
+
+    choice = input("Would you like to grid search parameters? [y/n]: ")
+    if choice == 'y':
+        GridSearchGrid = {
+            'kernel': ['rbf'],
+            'C': [0.1, 1, 10, 100],
+            'epsilon': [0.01, 0.05, 0.1, 0.2],
+            'gamma': ['scale', 'auto', 0.1, 0.01]
+        }
+
+        Split = TimeSeriesSplit(n_splits=5)
+
+        Search = GridSearchCV(
+            estimator=model,
+            param_grid=GridSearchGrid,
+            cv=Split,
+            scoring='neg_mean_squared_error',
+            verbose=2
+        )
+
+        Search.fit(Xtrain, Ytrain)
+        model = Search.best_estimator_
+
+        print("\nBest Parameters: " + str(Search.best_params_))
+
+    else:
+        model = svm.SVR(C = 100, epsilon = 0.01, gamma = 0.01, kernel = 'rbf')
+        model.fit(Xtrain, Ytrain)
+
+    predictions = model.predict(Xtest)
+    mse = mean_squared_error(Ytest, predictions)
+    mae = mean_absolute_error(Ytest, predictions)
+    r2 = r2_score(Ytest, predictions)
+    return model, mse, mae, r2, predictions
+
 def trainMetaLearner(ensDF):
-    X = ensDF[['XGBoost','GRU']]
-    Y = ensDF[['Actual']]
-    Xtrain, Xtest, Ytrain, Ytest = train_test_split(X, Y, test_size=0.2, random_state=42)
+    print("\ntraining meta learner...")
+    X = ensDF[['XGBoost','GRU','SVM']]
+    Y = ensDF['Actual'].values
 
     choice = input("Would you like to grid search parameters? [y/n]: ")
     if choice == 'y':
@@ -295,25 +337,14 @@ def trainMetaLearner(ensDF):
         Search = GridSearchCV(
             estimator = MetaModel,
             param_grid = GridSearchGrid,
-            cv = 5,
+            cv = TimeSeriesSplit(n_splits=5),
             scoring = 'neg_mean_squared_error')
-        Search.fit(Xtrain, Ytrain)
+        Search.fit(X, Y)
         MetaModel = Search.best_estimator_
         print("\nBest Parameters: " + str(Search.best_params_))
     else:
         MetaModel = Ridge(alpha = 100)
-        MetaModel.fit(Xtrain, Ytrain)
-
-    predictions = MetaModel.predict(Xtest)
-    mse = mean_squared_error(Ytest, predictions)
-    mae = mean_absolute_error(Ytest, predictions)
-    r2 = r2_score(Ytest, predictions)
-    print(f"\nMeta Model Results:")
-    print(f"MSE: {mse}")
-    print(f"MAE: {mae}")
-    print(f"R2: {r2}")
-
-    plotPredictionsvsReal(Ytest.values.flatten(), predictions)
+        MetaModel.fit(X, Y)
 
     return MetaModel
 
@@ -402,26 +433,49 @@ def GenerateBuildingDataframe(Time,squareFootage, Occupancy, LightingUsage, rene
 
     return DataFrame
 
-def Forecast(DataFrame, XGBoost, GRU, Meta, MinMaxScalerX, MinMaxScalerY, columns, Ytrain):
+def Forecast(DataFrame, XGBoost, GRU, SVM, Meta, MinMaxScalerX, MinMaxScalerY, columns, Ytrain):
     DF = DataFrame.copy()
     #store the predictions in an array because dataframes are too slow for the scale of this.
     #initialise the array with mean values of tempurature from training dataset. functionally this only really affects the first value.
     #if set to 0, the AI will assume that in one hour its gone from zero to a really high number and will give a bad prediction which is why the mean is used.
-    predictions = np.full(len(DF), Ytrain.mean())
+    #(inverse transformed mean cos its scaled)
+    mean = MinMaxScalerY.inverse_transform([[Ytrain.mean()]])[0][0]
+    predictions = np.full(len(DF), mean)
+    EnergyTrend = np.full(len(DF), mean)
     #this is much slower than doing everything in a batch like before, but allows the shifted values to be stored which is important for the models.
-    for i in range(24, len(DF)):
-        #fill in shifted columns with previous predictions.
-        if i - 1 >= 0:
-            DF.at[i, 'EnergyConsumptionShifted1'] = predictions[i - 1]
+    #fill the shifted columns with mean values so that the GRU doesn't freak out.
+    for i in range(24):
+        for s in [1, 2, 12, 24]:
+            DF.at[i, ('EnergyConsumptionShifted'+str(s))] = mean
+            DF.at[i, ('EnergyTrendShifted'+str(s))] = mean
 
+    for i in range(24, len(DF)):
+        #start actually predicting and filling in the shifted columns with real predicted values.
+        DF.at[i, 'EnergyConsumptionShifted1'] = predictions[i - 1]
+        DF.at[i, 'EnergyConsumptionShifted2'] = predictions[i - 2]
+        DF.at[i, 'EnergyConsumptionShifted12'] = predictions[i - 12]
+        DF.at[i, 'EnergyConsumptionShifted24'] = predictions[i - 24]
+
+        #find the trend. First, set the window.
+        CurWindow = predictions[max(0, i-12):i]
+        Trend = np.mean(CurWindow)
+        EnergyTrend[i-1] = Trend
+
+        DF.at[i, 'EnergyTrendShifted1'] = EnergyTrend[i - 1]
         if i - 2 >= 0:
-            DF.at[i, 'EnergyConsumptionShifted2'] = predictions[i - 2]
+            DF.at[i, 'EnergyTrendShifted2'] = EnergyTrend[i - 2]
+        else:
+            DF.at[i, 'EnergyTrendShifted2'] = mean
 
         if i - 12 >= 0:
-            DF.at[i, 'EnergyConsumptionShifted12'] = predictions[i - 12]
+            DF.at[i, 'EnergyTrendShifted12'] = EnergyTrend[i - 12]
+        else:
+            DF.at[i, 'EnergyTrendShifted12'] = mean
 
         if i - 24 >= 0:
-            DF.at[i, 'EnergyConsumptionShifted24'] = predictions[i - 24]
+            DF.at[i, 'EnergyTrendShifted24'] = EnergyTrend[i - 24]
+        else:
+            DF.at[i, 'EnergyTrendShifted24'] = mean
 
         #grab the current row + the GRU window
         Current = DF.iloc[[i]][columns]
@@ -435,13 +489,15 @@ def Forecast(DataFrame, XGBoost, GRU, Meta, MinMaxScalerX, MinMaxScalerY, column
         #decision tree is fussy about column names, so quickly convert to a dataframe
         XGBoostDF = pd.DataFrame(MinMaxScalerX.transform(Current), columns=columns)
         XGBoostPrediction = XGBoost.predict(XGBoostDF)
+        SVMPrediction = SVM.predict(XGBoostDF)
 
         #inverse transform back to normal
         GRUprediction = MinMaxScalerY.inverse_transform(GRUprediction)[0][0]
         XGBoostPrediction = MinMaxScalerY.inverse_transform(XGBoostPrediction.reshape(-1,1))[0][0]
+        SVMPrediction = MinMaxScalerY.inverse_transform(SVMPrediction.reshape(-1, 1))[0][0]
 
         #now give that to the Meta Learner
-        Input = pd.DataFrame({'XGBoost': [XGBoostPrediction], 'GRU': [GRUprediction]})
+        Input = pd.DataFrame({'XGBoost': [XGBoostPrediction], 'GRU': [GRUprediction], 'SVM': [SVMPrediction]})
         Forecast = Meta.predict(Input)[0]
 
         #store it so future predictions can be based on it, and reiterate
@@ -527,8 +583,6 @@ def ImportCosts(predictions,location):
 def main():
     # Load raw data
     raw = pd.read_csv("archive/Energy_consumption.csv")
-    #other dataset
-    #raw = pd.read_csv("archive/other datasets/combined_enhanced.csv")
     PPData = preprocessDataset(raw, window=3, WeekendToggle=True)
 
     columns = ['Temperature', 'Humidity', 'SquareFootage', 'Occupancy', 'HVACUsage',
@@ -537,33 +591,29 @@ def main():
         'HumidityShifted1', 'HumidityShifted2', 'HumidityShifted12', 'HumidityShifted24',
         'RenewableEnergyShifted1', 'RenewableEnergyShifted2', 'RenewableEnergyShifted12', 'RenewableEnergyShifted24',
         'EnergyConsumptionShifted1', 'EnergyConsumptionShifted2', 'EnergyConsumptionShifted12',
-        'EnergyConsumptionShifted24', 'Hour', 'Month', 'HourSin', 'HourCos'
+        'EnergyConsumptionShifted24', 'Hour', 'Month', 'HourSin', 'HourCos', 'EnergyTrend'
     ]
 
-    #(for no 1+2 shifted temp cols)
-    #columns = ['Temperature', 'Humidity', 'SquareFootage', 'Occupancy', 'HVACUsage',
-    #        'LightingUsage', 'RenewableEnergy', 'DayOfWeek', 'Holiday', 'TemperatureShifted12', 'TemperatureShifted24',
-    #        'HumidityShifted1', 'HumidityShifted2', 'HumidityShifted12', 'HumidityShifted24',
-    #        'RenewableEnergyShifted1', 'RenewableEnergyShifted2', 'RenewableEnergyShifted12', 'RenewableEnergyShifted24', 'EnergyConsumptionShifted12',
-    #        'EnergyConsumptionShifted24', 'Hour', 'Month', 'HourSin', 'HourCos'
-    #]
-
-    #columns = ['month','weekday','holidayType','hour','season','term','dayType','schoolDay']
     X = PPData[columns]
-    y = PPData['EnergyConsumption'].values.reshape(-1, 1)  # 2D for scaler
-    #y = PPData['kWh'].values.reshape(-1, 1)
+    Y = PPData['EnergyConsumption'].values.reshape(-1, 1)  # 2D for scaler
+
+    # training data = data to train models. 70%.
+    TrainingEnd = int(len(X) * 0.7)
+    # Meta data = data kept hidden to accuratley train Meta learner. 15% for meta training, 15% for final testing.
+    MetaEnd = int(len(X) * 0.85)
 
     # scale so the AI can use
     MinMaxScalerX = preprocessing.MinMaxScaler()
     MinMaxScalerY = preprocessing.MinMaxScaler()
-    Xscaled = MinMaxScalerX.fit_transform(X)
-    Yscaled = MinMaxScalerY.fit_transform(y)
+    # can't use fit_transform anymore cos it can only fit on the training data. it's a data leak otherwise!
+    XTrainscaled = MinMaxScalerX.fit(X.iloc[:TrainingEnd])
+    YTrainscaled = MinMaxScalerY.fit(Y[:TrainingEnd])
+    #scale the rest of the data
+    Yscaled = MinMaxScalerY.transform(Y)
+    Xscaled = MinMaxScalerX.transform(X)
     #apply to dataframe
     Xdf = pd.DataFrame(Xscaled, columns=X.columns)
     Yflat = Yscaled.flatten()
-
-    #no shuffle because time series
-    Xtrain, Xtest, Ytrain, Ytest = train_test_split(Xdf, Yflat, test_size=0.2, random_state=42, shuffle=False)
 
     # Make GRU sequences
     samples = 24
@@ -575,97 +625,92 @@ def main():
     Xsequences = np.array(Xsequences)
     Ysequences = np.array(Ysequences)
 
-    Size = int(len(Xsequences) * 0.8)
-    XtrainSeq, XtestSeq = Xsequences[:Size], Xsequences[Size:]
-    YtrainSeq, YtestSeq = Ysequences[:Size], Ysequences[Size:]
+    #match the X dataframe and Yflat data length with the sequences
+    XdfMatched = Xdf.iloc[samples:].reset_index(drop=True)
+    YflatMatched = Yflat[samples:]
 
-    #initialise the ensemble data frame
-    ensDF = pd.DataFrame()
-    #add the test data to the ensDF straight away. we scale it now to fit the other data.
-    ensDF['Actual'] = MinMaxScalerY.inverse_transform(Ytest.reshape(-1, 1)).flatten()
-    XGBoostAdded = False
-    GRUAdded = False
+    TrainingEnd -= samples
+    MetaEnd -= samples
+
+    # split off the training data
+    Xtrain, Ytrain = XdfMatched.iloc[:TrainingEnd], YflatMatched[:TrainingEnd]
+    # same for GRU sequence data
+    XtrainSeq, YtrainSeq = Xsequences[:TrainingEnd], Ysequences[:TrainingEnd]
+
+    # same idea for the Meta data
+    XMeta, YMeta = XdfMatched.iloc[TrainingEnd:MetaEnd], YflatMatched[TrainingEnd:MetaEnd]
+    XMetaSeq, YMetaSeq = Xsequences[TrainingEnd:MetaEnd], Ysequences[TrainingEnd:MetaEnd]
+
+    # test data
+    Xtest, Ytest = XdfMatched.iloc[MetaEnd:], YflatMatched[MetaEnd:]
+    XtestSeq, YtestSeq = Xsequences[MetaEnd:], Ysequences[MetaEnd:]
 
     while True:
         print("\n=== Energy Consumption Prediction Model ===")
-        print("1. Train and evaluate XGBoost model")
-        print("2. Train and evaluate GRU model")
-        print("3. View model performance metrics")
-        print("4. View current contents of ensemble Dataset")
-        print("5. Train and evaluate Meta Learner")
-        print("6. Forecast energy usage of a new building")
-        print("7. Forecast energy usage of an existing building")
-        print("8. Exit")
+        print("1. Train the model")
+        print("2. View model performance metrics")
+        print("3. Forecast energy usage of a new building")
+        print("4. Forecast energy usage of an existing building")
+        print("5. Exit")
 
         choice = input("Enter your choice (1-8): ").strip()
         if choice == '1':
-            model, mse, mae, r2 = trainXGBoost(Xtrain, Ytrain, Xtest, Ytest)
-            XGboost = model
-            print(ensDF)
-            predictions = model.predict(Xtest)
-            print(f"\nXGBoost Results:\nMSE: {mse:.4f}\nMAE: {mae:.4f}\nR²: {r2:.4f}")
-            if hasattr(model, 'feature_importances_'):
-                choice = input("would you like to see XGBoost analasis of variables' importance in the dataset? (y/n, no error checking): ")
-                if choice == "y":
-                    plt.figure(figsize=(12, 6))
-                    fi = model.feature_importances_
-                    sorted_idx = np.argsort(fi)
-                    pos = np.arange(sorted_idx.shape[0]) + .5
-                    plt.barh(pos, fi[sorted_idx], align='center')
-                    plt.yticks(pos, np.array(Xdf.columns)[sorted_idx])
-                    plt.title('Feature Importance (XGBoost)')
-                    plt.tight_layout()
-                    plt.show()
-            plotPredictionsvsReal(Ytest, predictions)
+            ensDF = pd.DataFrame()
+            ensDF['Actual'] = MinMaxScalerY.inverse_transform(YMeta.reshape(-1, 1)).flatten()
 
-            if XGBoostAdded == False:
-                XGBoostAdded = True
-                #because GRU data is different, if it runs first the dataset will be shorter. to stop a crash, detect and trim the data to fit if this is the case.
-                RescaledPredictions = MinMaxScalerY.inverse_transform(predictions.reshape(-1, 1)).flatten()
-                diff = len(RescaledPredictions) - len(ensDF)
-                if diff == 0:
-                    ensDF['XGBoost'] = RescaledPredictions
-                elif diff > 0:
-                    ensDF['XGBoost'] = RescaledPredictions[diff:]
+            print("\nENERGY PREDICTION MODEL TRAINING\n==============================")
+
+            XGBoost, mse, mae, r2, XGBoostMetaPreds = trainXGBoost(Xtrain, Ytrain, XMeta, YMeta)
+            print(f"\nXGBoost Model Results:\nMSE: {mse:.4f}\nMAE: {mae:.4f}\nR²: {r2:.4f}")
+            ensDF['XGBoost'] = MinMaxScalerY.inverse_transform(XGBoostMetaPreds.reshape(-1, 1)).flatten()
+
+            SVM, mse, mae, r2, SVMMetaPreds = TrainSVM(Xtrain, Ytrain, XMeta, YMeta)
+            print(f"\nSVM Model Results:\nMSE: {mse:.4f}\nMAE: {mae:.4f}\nR²: {r2:.4f}")
+            ensDF['SVM'] = MinMaxScalerY.inverse_transform(SVMMetaPreds.reshape(-1, 1)).flatten()
+
+            GRU, mse, mae, r2, history, YtestOG, PredictionsOG = trainGRU(XtrainSeq, YtrainSeq, XMetaSeq, YMetaSeq, MinMaxScalerY)
+            print(f"\nGRU Model Results:\nMSE: {mse:.4f}\nMAE: {mae:.4f}\nR²: {r2:.4f}")
+            GRUMetaPreds = GRU.predict(XMetaSeq)
+            ensDF['GRU'] = MinMaxScalerY.inverse_transform(GRUMetaPreds).flatten()
+
+            Meta = trainMetaLearner(ensDF)
+
+            #evaluating performance against training data
+            XGBoostMetaPreds = XGBoost.predict(Xtest)
+            SVMMetaPreds = SVM.predict(Xtest)
+            GRUMetaPreds = GRU.predict(XtestSeq)
+            #scale
+            XGBoostMetaPreds = MinMaxScalerY.inverse_transform(XGBoostMetaPreds.reshape(-1, 1)).flatten()
+            SVMMetaPreds = MinMaxScalerY.inverse_transform(SVMMetaPreds.reshape(-1, 1)).flatten()
+            GRUMetaPreds = MinMaxScalerY.inverse_transform(GRUMetaPreds).flatten()
+            #scale Ytest
+            ScaledYTest = MinMaxScalerY.inverse_transform(Ytest.reshape(-1, 1)).flatten()
+            #make ensDF
+            ensDF = pd.DataFrame({
+                'XGBoost': XGBoostMetaPreds,
+                'GRU': SVMMetaPreds,
+                'SVM': GRUMetaPreds
+            })
+
+            predictions = Meta.predict(ensDF)
+
+            mse = mean_squared_error(ScaledYTest, predictions)
+            mae = mean_absolute_error(ScaledYTest, predictions)
+            r2 = r2_score(ScaledYTest, predictions)
+            print(f"\nMeta Model Results:")
+            print(f"MSE: {mse}")
+            print(f"MAE: {mae}")
+            print(f"R2: {r2}")
+
+            plotPredictionsvsReal(ScaledYTest, predictions)
 
             input("Press Enter to continue...")
 
         elif choice == '2':
-            model, mse, mae, r2, history, YtestOG, PredictionsOG = trainGRU(XtrainSeq, YtrainSeq, XtestSeq, YtestSeq, MinMaxScalerY)
-            GRU = model
-
-            # Plot predictions vs actual
-            plotPredictionsvsReal(YtestOG,PredictionsOG)
-
-            print(f"\nGRU Model Results:\nMSE: {mse:.4f}\nMAE: {mae:.4f}\nR²: {r2:.4f}")
-
-            if GRUAdded == False:
-                GRUAdded = True
-                #gru's window means the first few values aren't counted so the dataset length doesn't match. trim the data to match.
-                CurrentLength = len(ensDF)
-                GRULength = len(PredictionsOG)
-                if GRULength < CurrentLength:
-                    ensDF = ensDF.iloc[-GRULength:].copy()
-                    # Keep only the last N rows
-
-                ensDF['GRU'] = PredictionsOG
-
-            TestingMenu(mse, mae, r2)
-            input("Press Enter to continue...")
-
-        elif choice == '3':
             PrintModelPerformance()
             input("\nPress Enter to continue...")
 
-        elif choice == '4':
-            print(ensDF)
-            input("\nPress Enter to continue...")
-
-        elif choice == '5':
-            Meta = trainMetaLearner(ensDF)
-            input("\nPress Enter to continue...")
-
-        elif choice == '6':
+        elif choice == '3':
             params = {}
             print("----------------BUILDING INPUT MENU----------------")
             print("Buildings physical location/specs: ")
@@ -719,7 +764,7 @@ def main():
             params["Time"] = setTime()
             #holidays will be set to all 'no' for now.
             DataFrame = GenerateBuildingDataframe(**params)
-            MetaForecast = Forecast(DataFrame,XGboost, GRU, Meta, MinMaxScalerX, MinMaxScalerY, columns,Ytrain)
+            MetaForecast = Forecast(DataFrame, XGBoost, GRU, SVM, Meta, MinMaxScalerX, MinMaxScalerY, columns, Ytrain)
             PlottableForecast = pd.Series(MetaForecast)
             plt.figure(figsize=(15, 6))
             plt.plot(PlottableForecast,alpha=0.2, color='blue', label='Hourly consumption')
@@ -727,7 +772,7 @@ def main():
             plt.ylabel("Energy Consumption (kWh)")
             plt.show()
 
-        elif choice == '7':
+        elif choice == '4':
             Building = ListBuildings()
             params = {}
             params['squareFootage'] = float(Building['squareFootage'])
@@ -747,7 +792,7 @@ def main():
                     params['HVACupper'] = int(Building['HVACupper'])
             params["Time"] = setTime()
             DataFrame = GenerateBuildingDataframe(**params)
-            MetaForecast = Forecast(DataFrame, XGboost, GRU, Meta, MinMaxScalerX, MinMaxScalerY, columns, Ytrain)
+            MetaForecast = Forecast(DataFrame, XGBoost, GRU, SVM, Meta, MinMaxScalerX, MinMaxScalerY, columns, Ytrain)
             PlottableForecast = pd.Series(MetaForecast)
             plt.figure(figsize=(15, 6))
             plt.plot(PlottableForecast, alpha=0.2, color='blue', label='Hourly consumption')
@@ -758,15 +803,10 @@ def main():
             pd.DataFrame(MetaForecast).to_csv('forecast.csv', index=False)
             pd.DataFrame(PlottableForecast).to_csv('plottable.csv', index=False)
 
-            #Analysis stuff
-
-            #analysis 1: Cost
-
-
-        elif choice == '8':
+        elif choice == '5':
             print("Exiting...")
             break
-        elif choice == '9':
+        elif choice == '6':
             print("DEBUG: testing price analysis\nTest 1: importing octopus energy prices: ")
             print(ImportCosts())
 

@@ -3,3 +3,7 @@ test1,2000,6,n,26,"London, UK",n,y,7,19,n,12,23
 test2,200,1,y,26,"London, UK",y,n,,,,,
 dubai no aircon,2000,7,n,26,Dubai,y,n,,,,,
 Tokyo test,1500,4,n,10,Tokyo,n,y,4,20,n,14,20
+"Madrid, HVAC, 7 people 2000 sqm",2000,7,n,10,Madrid,n,y,6,21,n,15,22
+London huge 24/7 87 people,20000,87,n,26,london,y,y,,,y,,
+"Irkutsk (Cold!), constant 5 ppl + HVAC, 3000sqft, 0 renewable",3000,5,n,0,Irkutsk,y,y,,,y,,
+"El Aziz, Libya (Hot!), same stats as Irkutsk",3000,5,n,0,"El Aziza, Libya",y,y,,,y,,
