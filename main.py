@@ -31,41 +31,48 @@ def preprocessDataset(data: pd.DataFrame, window: int = 12, WeekendToggle: bool 
     data['Timestamp'] = pd.to_datetime(data['Timestamp'])
     data['Hour'] = data['Timestamp'].dt.hour
     data['Month'] = data['Timestamp'].dt.month
+    data['MonthSin'] = np.sin(2 * np.pi * data['Month'] / 12)
+    data['MonthCos'] = np.cos(2 * np.pi * data['Month'] / 12)
+    data = data.drop(columns=['Month'])
     #cyclical encoding (map onto circle) better represents the day cycles.
-    data['HourSin'] = np.sin(2 * np.pi * data['Hour'] / 23.0)
-    data['HourCos'] = np.cos(2 * np.pi * data['Hour'] / 23.0)
+    data['HourSin'] = np.sin(2 * np.pi * data['Hour'] / 24)
+    data['HourCos'] = np.cos(2 * np.pi * data['Hour'] / 24)
+    data = data.drop(columns=['Hour'])
 
     if 'HVACUsage' in data.columns and data['HVACUsage'].dtype == 'object':
         data['HVACUsage'] = data['HVACUsage'].replace({'Off': 0, 'On': 1})
     if 'LightingUsage' in data.columns and data['LightingUsage'].dtype == 'object':
         data['LightingUsage'] = data['LightingUsage'].replace({'Off': 0, 'On': 1})
 
-    # Smooth columns with numbers
-    numeric_cols = data.select_dtypes(include=[np.number]).columns
-    #I was smoothing energy consumption for some reason. No wonder the model couldn't predict energy far beyond the mean.
-    #I've removed it, but am adding in an 'energy trend' column so the AI gets a bit of a hand in predictions.
-    data['EnergyTrend'] = data['EnergyConsumption'].rolling(window=window, center=False, min_periods=1).mean().bfill()
-    ColumnsToSmooth = ['Temperature', 'Humidity', 'RenewableEnergy']
-    for col in ColumnsToSmooth:
-        if col in data.columns:
-            filled = data[col].bfill()
-            #was reviewing for data leaks, and found one! center = True leaks data! changed to center = False.
-            smoothed = filled.rolling(window=window, center=False, min_periods=1).mean()
-            data[col] = smoothed.fillna(filled)
-
     # decision tree can't see the past like GRU can. solution? add columns with values shifted back by one.
     def shiftrow(ColumnName: str, df: pd.DataFrame) -> pd.DataFrame:
-        shift = [1, 2, 12, 24]
+        shift = [1, 2, 12, 24, 168]
         for i in shift:
             ColName = f"{ColumnName}Shifted{i}"
             df[ColName] = df[ColumnName].shift(i)
+            data[ColName] = data[ColName].fillna(data[ColName].mean())
         return df
+
+    # I was smoothing energy consumption for some reason. No wonder the model couldn't predict energy far beyond the mean.
+    # I've removed it, but am adding in an 'energy trend' column so the AI gets a bit of a hand in predictions.
+    data['EnergyTrend'] = data['EnergyConsumption'].rolling(window=window, center=False, min_periods=1).mean()
 
     data = shiftrow("Temperature", data)
     data = shiftrow("Humidity", data)
     data = shiftrow("RenewableEnergy", data)
     data = shiftrow("EnergyConsumption", data)
     data = shiftrow("EnergyTrend", data)
+    data = data.drop(columns=['EnergyTrend'])
+
+
+    #moved this after shifting rows, to see if that has an effect.
+    ColumnsToSmooth = ['Temperature', 'Humidity', 'RenewableEnergy']
+    for col in ColumnsToSmooth:
+        if col in data.columns:
+            filled = data[col].bfill()
+            # was reviewing for data leaks, and found one! center = True leaks data! changed to center = False.
+            smoothed = filled.rolling(window=window, center=False, min_periods=1).mean()
+            data[col] = smoothed.fillna(filled)
 
     def WordsToData(colname, mapping):
         data[colname] = data[colname].replace(mapping)
@@ -80,13 +87,21 @@ def preprocessDataset(data: pd.DataFrame, window: int = 12, WeekendToggle: bool 
         WordsToData('LightingUsage', {'Off': 0, 'On': 1})
     WordsToData('Holiday', {'No': 0, 'Yes': 1})
 
-    #weekendtoggle on is always better so this may be redundant, but I will leave it incase its useful on a new dataset.
-    if WeekendToggle:
-        daymap = {'Monday': 0, 'Tuesday': 0, 'Wednesday': 0, 'Thursday': 0, 'Friday': 0, 'Saturday': 1, 'Sunday': 1}
-    else:
-        daymap = {'Monday': 1, 'Tuesday': 2, 'Wednesday': 3, 'Thursday': 4, 'Friday': 5, 'Saturday': 6, 'Sunday': 7}
+    data['DayOfWeek'] = data['Timestamp'].dt.day_name()
+    daymap = {'Monday': 1, 'Tuesday': 2, 'Wednesday': 3, 'Thursday': 4, 'Friday': 5, 'Saturday': 6, 'Sunday': 7}
     data['DayOfWeek'] = data['DayOfWeek'].replace(daymap)
-
+    #to emulate the old weekend column, add a column to show if its the weekend or not
+    data['IsWeekend'] = data['Timestamp'].dt.dayofweek >= 5
+    #holding days like this is inferior to cyclically encoding them, now that I know what that is. Use this old code to help construct
+    #the cyclical encoding, and then drop this redundant column.
+    data['DaySin'] = np.sin(2 * np.pi * data['DayOfWeek'] / 7)
+    data['DayCos'] = np.cos(2 * np.pi * data['DayOfWeek'] / 7)
+    data = data.drop(columns=['DayOfWeek'])
+    #also add + cyclycally encode the week.
+    data['WeekOfYear'] = data['Timestamp'].dt.isocalendar().week.astype(int)
+    data['WeekSin'] = np.sin(2 * np.pi * data['WeekOfYear'] / 52)
+    data['WeekCos'] = np.cos(2 * np.pi * data['WeekOfYear'] / 52)
+    data = data.drop(columns=['WeekOfYear'])
     #drop any new NA values that may have occured.
     data = data.dropna().reset_index(drop=True)
     return data
@@ -183,13 +198,13 @@ def PrintModelPerformance():
         print("Model ID: ", model[0], ", MSE: ", model[1], ", MAE: ", model[2], ", R2: ", model[3])
     print("-----------------------------")
 
-def trainXGBoost(Xtrain, Ytrain, Xtest, Ytest):
+def trainXGBoost(Xtrain, Ytrain, Xtest, Ytest, MinMaxScalerY):
     print("\nTraining XGBoost model...")
 
     choice = input("Would you like to grid search parameters? [y/n]: ")
     if choice == 'y':
         model = xgboost.XGBRegressor(objective='reg:squarederror',random_state=42)
-
+        #Best Parameters: {'gamma': 0, 'learning_rate': 0.05, 'max_depth': 3, 'min_child_weight': 1, 'n_estimators': 200, 'reg_alpha': 0, 'reg_lambda': 10}
         GridSearchGrid = {
             'n_estimators': [100,200,500],
             'learning_rate': [0.01,0.05,0.1],
@@ -214,10 +229,14 @@ def trainXGBoost(Xtrain, Ytrain, Xtest, Ytest):
         print("\nBest Parameters: " + str(Search.best_params_))
 
     else:
-        model = xgboost.XGBRegressor(objective='reg:squarederror',random_state=42, learning_rate = 0.05, max_depth = 3, min_child_weight = 10, n_estimators = 500, reg_alpha = 0, reg_lambda = 1)
+        model = xgboost.XGBRegressor(objective='reg:squarederror',random_state=42, gamma = 0, learning_rate = 0.05, max_depth = 3, min_child_weight = 1, n_estimators = 200, reg_alpha = 0, reg_lambda = 10)
         model.fit(Xtrain, Ytrain)
 
     predictions = model.predict(Xtest)
+
+    #reshape
+    predictions = MinMaxScalerY.inverse_transform(predictions.reshape(-1, 1)).flatten()
+    Ytest = MinMaxScalerY.inverse_transform(Ytest.reshape(-1, 1)).flatten()
 
     mse = mean_squared_error(Ytest, predictions)
     mae = mean_absolute_error(Ytest, predictions)
@@ -237,7 +256,7 @@ def trainGRU(XtrainSeq, YtrainSeq, XtestSeq, YtestSeq, MinMaxScalerY):
                    return_sequences=False,
                    dropout=0.2),
         layers.Dense(64, activation='relu'),
-        layers.Dense(1),
+        layers.Dense(1)
     ])
 
     reduce_lr = tensorflow.keras.callbacks.ReduceLROnPlateau(
@@ -257,7 +276,7 @@ def trainGRU(XtrainSeq, YtrainSeq, XtestSeq, YtestSeq, MinMaxScalerY):
 
     history = model.fit(
         XtrainSeq, YtrainSeq,
-        epochs=100,
+        epochs=120,
         batch_size=64,
         validation_split=0.2,
         shuffle=False,
@@ -287,7 +306,7 @@ def plotPredictionsvsReal(truey, predy):
     plt.tight_layout()
     plt.show()
 
-def TrainSVM(Xtrain, Ytrain, Xtest, Ytest):
+def TrainSVM(Xtrain, Ytrain, Xtest, Ytest,MinMaxScalerY):
     print("\nTraining SVM model...")
     model = svm.SVR()
 
@@ -316,10 +335,15 @@ def TrainSVM(Xtrain, Ytrain, Xtest, Ytest):
         print("\nBest Parameters: " + str(Search.best_params_))
 
     else:
-        model = svm.SVR(C = 100, epsilon = 0.01, gamma = 0.01, kernel = 'rbf')
+        #Best Parameters: {'C': 10, 'epsilon': 0.05, 'gamma': 0.01, 'kernel': 'rbf'}
+        model = svm.SVR(C = 10, epsilon = 0.05, gamma = 0.01, kernel = 'rbf')
         model.fit(Xtrain, Ytrain)
 
     predictions = model.predict(Xtest)
+
+    predictions = MinMaxScalerY.inverse_transform(predictions.reshape(-1, 1)).flatten()
+    Ytest = MinMaxScalerY.inverse_transform(Ytest.reshape(-1, 1)).flatten()
+
     mse = mean_squared_error(Ytest, predictions)
     mae = mean_absolute_error(Ytest, predictions)
     r2 = r2_score(Ytest, predictions)
@@ -327,8 +351,13 @@ def TrainSVM(Xtrain, Ytrain, Xtest, Ytest):
 
 def trainMetaLearner(ensDF):
     print("\ntraining meta learner...")
-    X = ensDF[['XGBoost','GRU','SVM']]
+    X = ensDF[['XGBoost', 'GRU', 'SVM',
+               'HourSin', 'HourCos', 'DaySin', 'DayCos']]
+    #X = ensDF[['XGBoost', 'GRU', 'SVM']]
     Y = ensDF['Actual'].values
+
+    MetaScaler = preprocessing.StandardScaler()
+    Xscaled = MetaScaler.fit_transform(X)
 
     choice = input("Would you like to grid search parameters? [y/n]: ")
     if choice == 'y':
@@ -339,14 +368,14 @@ def trainMetaLearner(ensDF):
             param_grid = GridSearchGrid,
             cv = TimeSeriesSplit(n_splits=5),
             scoring = 'neg_mean_squared_error')
-        Search.fit(X, Y)
+        Search.fit(Xscaled, Y)
         MetaModel = Search.best_estimator_
         print("\nBest Parameters: " + str(Search.best_params_))
     else:
         MetaModel = Ridge(alpha = 100)
-        MetaModel.fit(X, Y)
+        MetaModel.fit(Xscaled, Y)
 
-    return MetaModel
+    return MetaModel, MetaScaler
 
 def GenerateBuildingDataframe(Time,squareFootage, Occupancy, LightingUsage, renewable, address, OperatingHoursExist, HVACexists, OperatingHoursStart = None, OperatingHoursEnd = None, HVACconstant = None, HVAClower = None, HVACupper = None):
     #8760 periods = 1 year.
@@ -433,7 +462,7 @@ def GenerateBuildingDataframe(Time,squareFootage, Occupancy, LightingUsage, rene
 
     return DataFrame
 
-def Forecast(DataFrame, XGBoost, GRU, SVM, Meta, MinMaxScalerX, MinMaxScalerY, columns, Ytrain):
+def Forecast(DataFrame, XGBoost, GRU, SVM, Meta, MetaScaler, MinMaxScalerX, MinMaxScalerY, columns, Ytrain):
     DF = DataFrame.copy()
     #store the predictions in an array because dataframes are too slow for the scale of this.
     #initialise the array with mean values of tempurature from training dataset. functionally this only really affects the first value.
@@ -442,10 +471,20 @@ def Forecast(DataFrame, XGBoost, GRU, SVM, Meta, MinMaxScalerX, MinMaxScalerY, c
     mean = MinMaxScalerY.inverse_transform([[Ytrain.mean()]])[0][0]
     predictions = np.full(len(DF), mean)
     EnergyTrend = np.full(len(DF), mean)
+    DF['EnergyConsumptionShifted1'] = mean
+    DF['EnergyConsumptionShifted2'] = mean
+    DF['EnergyConsumptionShifted12'] = mean
+    DF['EnergyConsumptionShifted24'] = mean
+    DF['EnergyConsumptionShifted168'] = mean
+    DF['EnergyTrendShifted1'] = mean
+    DF['EnergyTrendShifted2'] = mean
+    DF['EnergyTrendShifted12'] = mean
+    DF['EnergyTrendShifted24'] = mean
+    DF['EnergyTrendShifted168'] = mean
     #this is much slower than doing everything in a batch like before, but allows the shifted values to be stored which is important for the models.
     #fill the shifted columns with mean values so that the GRU doesn't freak out.
     for i in range(24):
-        for s in [1, 2, 12, 24]:
+        for s in [1, 2, 12, 24, 168]:
             DF.at[i, ('EnergyConsumptionShifted'+str(s))] = mean
             DF.at[i, ('EnergyTrendShifted'+str(s))] = mean
 
@@ -453,41 +492,30 @@ def Forecast(DataFrame, XGBoost, GRU, SVM, Meta, MinMaxScalerX, MinMaxScalerY, c
         #start actually predicting and filling in the shifted columns with real predicted values.
         DF.at[i, 'EnergyConsumptionShifted1'] = predictions[i - 1]
         DF.at[i, 'EnergyConsumptionShifted2'] = predictions[i - 2]
-        DF.at[i, 'EnergyConsumptionShifted12'] = predictions[i - 12]
-        DF.at[i, 'EnergyConsumptionShifted24'] = predictions[i - 24]
+        DF.at[i, 'EnergyConsumptionShifted12'] = predictions[max(0, i - 12)]
+        DF.at[i, 'EnergyConsumptionShifted24'] = predictions[max(0, i - 24)]
+        DF.at[i, 'EnergyConsumptionShifted168'] = predictions[max(0, i - 168)]
 
         #find the trend. First, set the window.
         CurWindow = predictions[max(0, i-12):i]
         Trend = np.mean(CurWindow)
-        EnergyTrend[i-1] = Trend
-
         DF.at[i, 'EnergyTrendShifted1'] = EnergyTrend[i - 1]
-        if i - 2 >= 0:
-            DF.at[i, 'EnergyTrendShifted2'] = EnergyTrend[i - 2]
-        else:
-            DF.at[i, 'EnergyTrendShifted2'] = mean
-
-        if i - 12 >= 0:
-            DF.at[i, 'EnergyTrendShifted12'] = EnergyTrend[i - 12]
-        else:
-            DF.at[i, 'EnergyTrendShifted12'] = mean
-
-        if i - 24 >= 0:
-            DF.at[i, 'EnergyTrendShifted24'] = EnergyTrend[i - 24]
-        else:
-            DF.at[i, 'EnergyTrendShifted24'] = mean
+        DF.at[i, 'EnergyTrendShifted2'] = EnergyTrend[i - 2]
+        DF.at[i, 'EnergyTrendShifted12'] = EnergyTrend[max(0, i - 12)]
+        DF.at[i, 'EnergyTrendShifted24'] = EnergyTrend[max(0, i - 24)]
+        DF.at[i, 'EnergyTrendShifted168'] = EnergyTrend[max(0, i - 168)]
+        EnergyTrend[i] = Trend
 
         #grab the current row + the GRU window
         Current = DF.iloc[[i]][columns]
         GRUWindow = DF.iloc[i-23:i+1][columns]
         Current = MinMaxScalerX.transform(Current)
-        GRUWindow = MinMaxScalerX.transform(GRUWindow)
-        GRUWindow = GRUWindow.reshape(1,24, len(columns))
+        GRUWindow = MinMaxScalerX.transform(GRUWindow).reshape(1,24, len(columns))
 
         #now predict
         GRUprediction = GRU.predict(GRUWindow)
         #decision tree is fussy about column names, so quickly convert to a dataframe
-        XGBoostDF = pd.DataFrame(MinMaxScalerX.transform(Current), columns=columns)
+        XGBoostDF = pd.DataFrame(Current, columns=columns)
         XGBoostPrediction = XGBoost.predict(XGBoostDF)
         SVMPrediction = SVM.predict(XGBoostDF)
 
@@ -497,12 +525,31 @@ def Forecast(DataFrame, XGBoost, GRU, SVM, Meta, MinMaxScalerX, MinMaxScalerY, c
         SVMPrediction = MinMaxScalerY.inverse_transform(SVMPrediction.reshape(-1, 1))[0][0]
 
         #now give that to the Meta Learner
-        Input = pd.DataFrame({'XGBoost': [XGBoostPrediction], 'GRU': [GRUprediction], 'SVM': [SVMPrediction]})
-        Forecast = Meta.predict(Input)[0]
+        Input = pd.DataFrame({
+            'XGBoost': [XGBoostPrediction],
+            'GRU': [GRUprediction],
+            'SVM': [SVMPrediction],
+            'HourSin': [DF.at[i, 'HourSin']],
+            'HourCos': [DF.at[i, 'HourCos']],
+            'DaySin': [DF.at[i, 'DaySin']],
+            'DayCos': [DF.at[i, 'DayCos']],
+            'WeekSin': [DF.at[i, 'WeekSin']],
+            'WeekCos': [DF.at[i, 'WeekCos']],
+            'MonthSin': [DF.at[i, 'MonthSin']],
+            'MonthCos': [DF.at[i, 'MonthCos']],
+            'Temperature': [DF.at[i, 'Temperature']],
+            'Occupancy': [DF.at[i, 'Occupancy']],
+            'HVACUsage': [DF.at[i, 'HVACUsage']],
+            'LightingUsage': [DF.at[i, 'LightingUsage']],
+            'IsWeekend': [DF.at[i, 'IsWeekend']]
+        })
+        Forecast = Meta.predict(MetaScaler.transform(Input[['XGBoost', 'GRU', 'SVM',
+               'HourSin', 'HourCos', 'DaySin', 'DayCos']]))[0]
 
-        #store it so future predictions can be based on it, and reiterate
-        predictions[i] = Forecast
-    
+        #store it so future predictions can be based on it, and reiterate.
+        #cap forecast at 0, cos if the linear models are overly favoured, they will extrapolate below 0 sometimes if you let them.
+        predictions[i] = max(0.0, Forecast)
+
     #the first 24 hours are temp so just throw them away. throw away the next day of data too to give the predictions time to settle.
     return predictions[49:]
 
@@ -510,7 +557,11 @@ def WriteCSVHeaders():
     #just for development, writes headers in the csv
     with open('BuildingData.csv', 'a', newline='') as file:
         writer = csv.writer(file)
-        writer.writerow(["HouseID", "squareFootage", "Occupancy", "LightingUsage", "renewable","address", "OperatingHoursExist", "HVACexists", "OperatingHoursStart","OperatingHoursEnd", "HVACconstant", "HVAClower", "HVACupper"])
+        writer.writerow(["HouseID", "squareFootage", "Occupancy", "LightingUsage",
+                         "renewable","address", "OperatingHoursExist", "HVACexists",
+                         "OperatingHoursStart","OperatingHoursEnd", "HVACconstant",
+                         "HVAClower", "HVACupper"
+        ])
 
 def writeBuilding(squareFootage, Occupancy, LightingUsage, renewable, address, OperatingHoursExist, HVACexists, OperatingHoursStart = None, OperatingHoursEnd = None, HVACconstant = None, HVAClower = None, HVACupper = None):
     label = input("please enter a name/label for this building: ")
@@ -548,7 +599,7 @@ def setTime():
     TimeInput = input(
         "Please input length of time you would like to predict for: (1: 1 week, 2: 2 weeks, 3: 1 month, 4: 3 months, 5: 6 months, 6: 1 year): ")
     # timeloss = hours dropped because of AI shenanigans.
-    TimeLoss = 73
+    TimeLoss = 217
     if TimeInput == "1":
         Time = 168 + TimeLoss
     elif TimeInput == "2":
@@ -586,28 +637,45 @@ def main():
     PPData = preprocessDataset(raw, window=3, WeekendToggle=True)
 
     columns = ['Temperature', 'Humidity', 'SquareFootage', 'Occupancy', 'HVACUsage',
-        'LightingUsage', 'RenewableEnergy', 'DayOfWeek', 'Holiday',
+        'LightingUsage', 'RenewableEnergy', 'DaySin', 'DayCos', 'Holiday',
         'TemperatureShifted1', 'TemperatureShifted2', 'TemperatureShifted12', 'TemperatureShifted24',
         'HumidityShifted1', 'HumidityShifted2', 'HumidityShifted12', 'HumidityShifted24',
         'RenewableEnergyShifted1', 'RenewableEnergyShifted2', 'RenewableEnergyShifted12', 'RenewableEnergyShifted24',
         'EnergyConsumptionShifted1', 'EnergyConsumptionShifted2', 'EnergyConsumptionShifted12',
-        'EnergyConsumptionShifted24', 'Hour', 'Month', 'HourSin', 'HourCos', 'EnergyTrend'
+        'EnergyConsumptionShifted24', 'HourSin', 'HourCos','EnergyTrendShifted1',
+        'EnergyTrendShifted2', 'EnergyTrendShifted12', 'EnergyTrendShifted24', 'EnergyTrendShifted168',
+        'TemperatureShifted168','HumidityShifted168','RenewableEnergyShifted168','EnergyConsumptionShifted168',
+        'IsWeekend', 'MonthSin', 'MonthCos', 'WeekSin', 'WeekCos'
     ]
 
     X = PPData[columns]
     Y = PPData['EnergyConsumption'].values.reshape(-1, 1)  # 2D for scaler
 
-    # training data = data to train models. 70%.
+    cols = ['Temperature', 'Humidity', 'SquareFootage', 'Occupancy', 'HVACUsage',
+        'LightingUsage', 'RenewableEnergy', 'DaySin', 'DayCos', 'Holiday',
+        'TemperatureShifted1', 'TemperatureShifted2', 'TemperatureShifted12', 'TemperatureShifted24',
+        'HumidityShifted1', 'HumidityShifted2', 'HumidityShifted12', 'HumidityShifted24',
+        'RenewableEnergyShifted1', 'RenewableEnergyShifted2', 'RenewableEnergyShifted12', 'RenewableEnergyShifted24',
+        'EnergyConsumptionShifted1', 'EnergyConsumptionShifted2', 'EnergyConsumptionShifted12',
+        'EnergyConsumptionShifted24', 'HourSin', 'HourCos','EnergyTrendShifted1',
+        'EnergyTrendShifted2', 'EnergyTrendShifted12', 'EnergyTrendShifted24', 'EnergyTrendShifted168',
+        'TemperatureShifted168','HumidityShifted168','RenewableEnergyShifted168','EnergyConsumptionShifted168',
+        'IsWeekend', 'MonthSin', 'MonthCos', 'WeekSin', 'WeekCos', 'EnergyConsumption'
+    ]
+    print(PPData[cols].corr()[['EnergyConsumption']])
+
+    #percentage splits
     TrainingEnd = int(len(X) * 0.7)
-    # Meta data = data kept hidden to accuratley train Meta learner. 15% for meta training, 15% for final testing.
-    MetaEnd = int(len(X) * 0.85)
+    #size of data. 168 is a week of data, and is therefore about the minimum for testing data. Meta doesn't need much, so 100 rows should be fine.
+    TestSize = 168
+    MetaSize = 100
 
     # scale so the AI can use
     MinMaxScalerX = preprocessing.MinMaxScaler()
     MinMaxScalerY = preprocessing.MinMaxScaler()
     # can't use fit_transform anymore cos it can only fit on the training data. it's a data leak otherwise!
-    XTrainscaled = MinMaxScalerX.fit(X.iloc[:TrainingEnd])
-    YTrainscaled = MinMaxScalerY.fit(Y[:TrainingEnd])
+    MinMaxScalerX.fit(X.iloc[:TrainingEnd])
+    MinMaxScalerY.fit(Y[:TrainingEnd])
     #scale the rest of the data
     Yscaled = MinMaxScalerY.transform(Y)
     Xscaled = MinMaxScalerX.transform(X)
@@ -619,9 +687,9 @@ def main():
     samples = 24
     Xsequences = []
     Ysequences = []
-    for i in range(len(Xscaled) - samples):
-        Xsequences.append(Xscaled[i:(i + samples)])
-        Ysequences.append(Yscaled[i + samples - 1][0])
+    for i in range(samples, len(Xscaled)):
+        Xsequences.append(Xscaled[i - samples + 1: i + 1])
+        Ysequences.append(Yscaled[i][0])
     Xsequences = np.array(Xsequences)
     Ysequences = np.array(Ysequences)
 
@@ -629,8 +697,8 @@ def main():
     XdfMatched = Xdf.iloc[samples:].reset_index(drop=True)
     YflatMatched = Yflat[samples:]
 
-    TrainingEnd -= samples
-    MetaEnd -= samples
+    TrainingEnd = (len(X) - samples) - TestSize - MetaSize + samples
+    MetaEnd = (len(X) - samples) - TestSize + samples
 
     # split off the training data
     Xtrain, Ytrain = XdfMatched.iloc[:TrainingEnd], YflatMatched[:TrainingEnd]
@@ -660,20 +728,34 @@ def main():
 
             print("\nENERGY PREDICTION MODEL TRAINING\n==============================")
 
-            XGBoost, mse, mae, r2, XGBoostMetaPreds = trainXGBoost(Xtrain, Ytrain, XMeta, YMeta)
+            XGBoost, mse, mae, r2, XGBoostMetaPreds = trainXGBoost(Xtrain, Ytrain, XMeta, YMeta, MinMaxScalerY)
             print(f"\nXGBoost Model Results:\nMSE: {mse:.4f}\nMAE: {mae:.4f}\nR²: {r2:.4f}")
-            ensDF['XGBoost'] = MinMaxScalerY.inverse_transform(XGBoostMetaPreds.reshape(-1, 1)).flatten()
+            ensDF['XGBoost'] = XGBoostMetaPreds
 
-            SVM, mse, mae, r2, SVMMetaPreds = TrainSVM(Xtrain, Ytrain, XMeta, YMeta)
+            SVM, mse, mae, r2, SVMMetaPreds = TrainSVM(Xtrain, Ytrain, XMeta, YMeta, MinMaxScalerY)
             print(f"\nSVM Model Results:\nMSE: {mse:.4f}\nMAE: {mae:.4f}\nR²: {r2:.4f}")
-            ensDF['SVM'] = MinMaxScalerY.inverse_transform(SVMMetaPreds.reshape(-1, 1)).flatten()
+            ensDF['SVM'] = SVMMetaPreds
 
             GRU, mse, mae, r2, history, YtestOG, PredictionsOG = trainGRU(XtrainSeq, YtrainSeq, XMetaSeq, YMetaSeq, MinMaxScalerY)
             print(f"\nGRU Model Results:\nMSE: {mse:.4f}\nMAE: {mae:.4f}\nR²: {r2:.4f}")
-            GRUMetaPreds = GRU.predict(XMetaSeq)
-            ensDF['GRU'] = MinMaxScalerY.inverse_transform(GRUMetaPreds).flatten()
+            ensDF['GRU'] = PredictionsOG
 
-            Meta = trainMetaLearner(ensDF)
+            Unscaled = pd.DataFrame(MinMaxScalerX.inverse_transform(XMeta), columns=columns)
+            ensDF['HourSin'] = Unscaled['HourSin'].values
+            ensDF['HourCos'] = Unscaled['HourCos'].values
+            ensDF['DaySin'] = Unscaled['DaySin'].values
+            ensDF['DayCos'] = Unscaled['DayCos'].values
+            ensDF['WeekSin'] = Unscaled['WeekSin'].values
+            ensDF['WeekCos'] = Unscaled['WeekCos'].values
+            ensDF['MonthSin'] = Unscaled['MonthSin'].values
+            ensDF['MonthCos'] = Unscaled['MonthCos'].values
+            ensDF['Temperature'] = Unscaled['Temperature'].values
+            ensDF['Occupancy'] = Unscaled['Occupancy'].values
+            ensDF['HVACUsage'] = Unscaled['HVACUsage'].values
+            ensDF['LightingUsage'] = Unscaled['LightingUsage'].values
+            ensDF['IsWeekend'] = Unscaled['IsWeekend'].values
+
+            Meta, MetaScaler = trainMetaLearner(ensDF)
 
             #evaluating performance against training data
             XGBoostMetaPreds = XGBoost.predict(Xtest)
@@ -684,25 +766,41 @@ def main():
             SVMMetaPreds = MinMaxScalerY.inverse_transform(SVMMetaPreds.reshape(-1, 1)).flatten()
             GRUMetaPreds = MinMaxScalerY.inverse_transform(GRUMetaPreds).flatten()
             #scale Ytest
-            ScaledYTest = MinMaxScalerY.inverse_transform(Ytest.reshape(-1, 1)).flatten()
+            UnscaledYTest = MinMaxScalerY.inverse_transform(Ytest.reshape(-1, 1)).flatten()
+            #transform test data
+            UnscaledX = pd.DataFrame(MinMaxScalerX.inverse_transform(Xtest), columns=columns)
             #make ensDF
             ensDF = pd.DataFrame({
                 'XGBoost': XGBoostMetaPreds,
-                'GRU': SVMMetaPreds,
-                'SVM': GRUMetaPreds
+                'GRU': GRUMetaPreds,
+                'SVM': SVMMetaPreds,
+                'HourSin': UnscaledX['HourSin'].values,
+                'HourCos': UnscaledX['HourCos'].values,
+                'DaySin': UnscaledX['DaySin'].values,
+                'DayCos': UnscaledX['DayCos'].values,
+                'WeekSin': UnscaledX['WeekSin'].values,
+                'WeekCos': UnscaledX['WeekCos'].values,
+                'MonthSin': UnscaledX['MonthSin'].values,
+                'MonthCos': UnscaledX['MonthCos'].values,
+                'Temperature': UnscaledX['Temperature'].values,
+                'Occupancy': UnscaledX['Occupancy'].values,
+                'HVACUsage': UnscaledX['HVACUsage'].values,
+                'LightingUsage': UnscaledX['LightingUsage'].values,
+                'IsWeekend': UnscaledX['IsWeekend'].values
             })
 
-            predictions = Meta.predict(ensDF)
+            predictions = Meta.predict(MetaScaler.transform(ensDF[['XGBoost', 'GRU', 'SVM',
+               'HourSin', 'HourCos', 'DaySin', 'DayCos']]))
 
-            mse = mean_squared_error(ScaledYTest, predictions)
-            mae = mean_absolute_error(ScaledYTest, predictions)
-            r2 = r2_score(ScaledYTest, predictions)
+            mse = mean_squared_error(UnscaledYTest, predictions)
+            mae = mean_absolute_error(UnscaledYTest, predictions)
+            r2 = r2_score(UnscaledYTest, predictions)
             print(f"\nMeta Model Results:")
             print(f"MSE: {mse}")
             print(f"MAE: {mae}")
             print(f"R2: {r2}")
 
-            plotPredictionsvsReal(ScaledYTest, predictions)
+            plotPredictionsvsReal(UnscaledYTest, predictions)
 
             input("Press Enter to continue...")
 
@@ -764,7 +862,7 @@ def main():
             params["Time"] = setTime()
             #holidays will be set to all 'no' for now.
             DataFrame = GenerateBuildingDataframe(**params)
-            MetaForecast = Forecast(DataFrame, XGBoost, GRU, SVM, Meta, MinMaxScalerX, MinMaxScalerY, columns, Ytrain)
+            MetaForecast = Forecast(DataFrame, XGBoost, GRU, SVM, Meta, MetaScaler, MinMaxScalerX, MinMaxScalerY, columns, Ytrain)
             PlottableForecast = pd.Series(MetaForecast)
             plt.figure(figsize=(15, 6))
             plt.plot(PlottableForecast,alpha=0.2, color='blue', label='Hourly consumption')
@@ -792,7 +890,7 @@ def main():
                     params['HVACupper'] = int(Building['HVACupper'])
             params["Time"] = setTime()
             DataFrame = GenerateBuildingDataframe(**params)
-            MetaForecast = Forecast(DataFrame, XGBoost, GRU, SVM, Meta, MinMaxScalerX, MinMaxScalerY, columns, Ytrain)
+            MetaForecast = Forecast(DataFrame, XGBoost, GRU, SVM, Meta,MetaScaler, MinMaxScalerX, MinMaxScalerY, columns, Ytrain)
             PlottableForecast = pd.Series(MetaForecast)
             plt.figure(figsize=(15, 6))
             plt.plot(PlottableForecast, alpha=0.2, color='blue', label='Hourly consumption')
