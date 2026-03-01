@@ -1,4 +1,6 @@
 import csv
+import datetime
+
 import xgboost
 import numpy as np
 import pandas as pd
@@ -460,7 +462,7 @@ def GenerateBuildingDataframe(Time,squareFootage, Occupancy, LightingUsage, rene
     #for debugging purposes
     DataFrame.to_csv("Data.csv")
 
-    return DataFrame
+    return DataFrame, lat, lon
 
 def Forecast(DataFrame, XGBoost, GRU, SVM, Meta, MetaScaler, MinMaxScalerX, MinMaxScalerY, columns, Ytrain):
     DF = DataFrame.copy()
@@ -614,27 +616,57 @@ def setTime():
         Time = 8766 + TimeLoss
     return Time
 
-def ImportCosts(predictions,location):
+def CalculateCosts(predictions, BuildingDataFrame, lat, lon):
+    #first, find the postcode using geocode API from lat and lon
+    url = f"https://api.postcodes.io/postcodes?lon={lon}&lat={lat}"
+    response = requests.get(url)
+    Postcode = response.json().get("result")
+    Postcode = Postcode[0]['postcode']
     #using the octopus energy cost API (no account needed for energy prices)
-    ProductCode = "AGILE-FLEX-22-11-25"
-    RegionCode = "L"
-    TariffCode = "E-1R-"+ProductCode+"-"+RegionCode
-    response = requests.get("https://api.octopus.energy/v1/products/"+ProductCode+"/electricity-tariffs/"+TariffCode+"/standard-unit-rates/"+"?period_from=2025-01-01T00:00:00Z"+"&period_to=2025-01-31T23:59:59Z")
-    data = response.json()
-    DataDataframe = pd.DataFrame(data['results'])
+    #first of all, we need to find the region code. The API can do this from the postcode.
+    response = requests.get("https://api.octopus.energy/v1/industry/grid-supply-points/?postcode="+Postcode)
+    RegionCode = response.json().get("results", [])
+    #now we return the cost information
+    ProductCode = "AGILE-24-04-03"
+    TariffCode = "E-1R-"+ProductCode+"-"+ RegionCode[0]['group_id'].strip('_')
+    #cut the dataframe to match predictions.
+    BuildingDataFrame = BuildingDataFrame.iloc[-len(predictions):].copy()
+    First = BuildingDataFrame['Timestamp'].iloc[0]
+    FirstString = First.strftime("%Y-%m-%dT%H:%M:%SZ")
+    Last = BuildingDataFrame['Timestamp'].iloc[-1] + pd.Timedelta(hours=1)
+    LastString = Last.strftime("%Y-%m-%dT%H:%M:%SZ")
+    url = str("https://api.octopus.energy/v1/products/"+ProductCode+"/electricity-tariffs/"+TariffCode+"/standard-unit-rates/"+"?period_from="+FirstString+"&period_to="+LastString)
+    #fetch the results one page at a time, tried setting the page limit to max but it just didn't work. This is more robust anyway.
+    results = []
+    while url:
+        response = requests.get(url)
+        data = response.json()
+        results.extend(data.get('results', []))
+        url = data.get('next')
+    DataDataframe = pd.DataFrame(results)
     DataDataframe['valid_from'] = pd.to_datetime(DataDataframe['valid_from'])
     DataDataframe['valid_to'] = pd.to_datetime(DataDataframe['valid_to'])
-    #sort by date because Octopus
+    #sort by date because Octopus doesn't all the time
     DataDataframe = DataDataframe.sort_values('valid_from').reset_index(drop=True)
     #only hourly data needed, so slice out every other row
-    DataDataframe = DataDataframe.iloc[::2].copy()
+    DataDataframe = DataDataframe.iloc[1::2].reset_index(drop=True)
 
-    return DataDataframe[['valid_from', 'value_inc_vat']]
+    #now the comparison!
+    DataDataframe = DataDataframe.iloc[:min(len(DataDataframe), len(predictions))]
+    predictions = predictions[:min(len(DataDataframe), len(predictions))]
+    DataDataframe['predictions'] = predictions
+    DataDataframe['CostVAT'] = DataDataframe['value_inc_vat'] * DataDataframe['predictions']
+    DataDataframe['CostEXCVAT'] = DataDataframe['value_exc_vat'] * DataDataframe['predictions']
+
+    #print(DataDataframe)
 
 def main():
     # Load raw data
     raw = pd.read_csv("archive/Energy_consumption.csv")
     PPData = preprocessDataset(raw, window=3, WeekendToggle=True)
+    MetaForecast = []
+    lat = 1.0
+    lon = 1.0
 
     columns = ['Temperature', 'Humidity', 'SquareFootage', 'Occupancy', 'HVACUsage',
         'LightingUsage', 'RenewableEnergy', 'DaySin', 'DayCos', 'Holiday',
@@ -861,8 +893,8 @@ def main():
                 writeBuilding(**params)
             params["Time"] = setTime()
             #holidays will be set to all 'no' for now.
-            DataFrame = GenerateBuildingDataframe(**params)
-            MetaForecast = Forecast(DataFrame, XGBoost, GRU, SVM, Meta, MetaScaler, MinMaxScalerX, MinMaxScalerY, columns, Ytrain)
+            BuildingDataFrame, lat, lon = GenerateBuildingDataframe(**params)
+            MetaForecast = Forecast(BuildingDataFrame, XGBoost, GRU, SVM, Meta, MetaScaler, MinMaxScalerX, MinMaxScalerY, columns, Ytrain)
             PlottableForecast = pd.Series(MetaForecast)
             plt.figure(figsize=(15, 6))
             plt.plot(PlottableForecast,alpha=0.2, color='blue', label='Hourly consumption')
@@ -889,8 +921,8 @@ def main():
                     params['HVAClower'] = int(Building['HVAClower'])
                     params['HVACupper'] = int(Building['HVACupper'])
             params["Time"] = setTime()
-            DataFrame = GenerateBuildingDataframe(**params)
-            MetaForecast = Forecast(DataFrame, XGBoost, GRU, SVM, Meta,MetaScaler, MinMaxScalerX, MinMaxScalerY, columns, Ytrain)
+            BuildingDataFrame, lat, lon = GenerateBuildingDataframe(**params)
+            MetaForecast = Forecast(BuildingDataFrame, XGBoost, GRU, SVM, Meta,MetaScaler, MinMaxScalerX, MinMaxScalerY, columns, Ytrain)
             PlottableForecast = pd.Series(MetaForecast)
             plt.figure(figsize=(15, 6))
             plt.plot(PlottableForecast, alpha=0.2, color='blue', label='Hourly consumption')
@@ -906,7 +938,7 @@ def main():
             break
         elif choice == '6':
             print("DEBUG: testing price analysis\nTest 1: importing octopus energy prices: ")
-            print(ImportCosts())
+            print(CalculateCosts(MetaForecast, BuildingDataFrame, lat, lon))
 
         else:
             print("Invalid choice. Please try again.")

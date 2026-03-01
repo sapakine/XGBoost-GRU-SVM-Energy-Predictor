@@ -7,3 +7,4 @@ Tokyo test,1500,4,n,10,Tokyo,n,y,4,20,n,14,20
 London huge 24/7 87 people,20000,87,n,26,london,y,y,,,y,,
 "Irkutsk (Cold!), constant 5 ppl + HVAC, 3000sqft, 0 renewable",3000,5,n,0,Irkutsk,y,y,,,y,,
 "El Aziz, Libya (Hot!), same stats as Irkutsk",3000,5,n,0,"El Aziza, Libya",y,y,,,y,,
+Glasgow 34 ppl everything on,1200,34,y,26,Glasgow,y,y,,,y,,
