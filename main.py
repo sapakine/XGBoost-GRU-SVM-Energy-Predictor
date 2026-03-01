@@ -1,6 +1,6 @@
 import csv
 import datetime
-
+import joblib
 import xgboost
 import numpy as np
 import pandas as pd
@@ -236,6 +236,8 @@ def trainXGBoost(Xtrain, Ytrain, Xtest, Ytest, MinMaxScalerY):
 
     predictions = model.predict(Xtest)
 
+    joblib.dump(model, 'XGBoost.pkl')
+
     #reshape
     predictions = MinMaxScalerY.inverse_transform(predictions.reshape(-1, 1)).flatten()
     Ytest = MinMaxScalerY.inverse_transform(Ytest.reshape(-1, 1)).flatten()
@@ -273,7 +275,7 @@ def trainGRU(XtrainSeq, YtrainSeq, XtestSeq, YtestSeq, MinMaxScalerY):
     )
 
     model_checkpoint = tensorflow.keras.callbacks.ModelCheckpoint(
-        'best_model.h5', save_best_only=True, monitor='val_loss', mode='min'
+        'BestModel.h5', save_best_only=True, monitor='val_loss', mode='min'
     )
 
     history = model.fit(
@@ -285,6 +287,8 @@ def trainGRU(XtrainSeq, YtrainSeq, XtestSeq, YtestSeq, MinMaxScalerY):
         callbacks=[early_stopping, reduce_lr, model_checkpoint],
         verbose=1
     )
+
+    joblib.dump(model, 'GRU.pkl')
 
     # inverse transform back to understandable data, and flatten so its not a sequential GRU thing anymore
     predictions = model.predict(XtestSeq)
@@ -342,6 +346,8 @@ def TrainSVM(Xtrain, Ytrain, Xtest, Ytest,MinMaxScalerY):
         model.fit(Xtrain, Ytrain)
 
     predictions = model.predict(Xtest)
+
+    joblib.dump(model, 'SVM.pkl')
 
     predictions = MinMaxScalerY.inverse_transform(predictions.reshape(-1, 1)).flatten()
     Ytest = MinMaxScalerY.inverse_transform(Ytest.reshape(-1, 1)).flatten()
@@ -450,8 +456,8 @@ def GenerateBuildingDataframe(Time,squareFootage, Occupancy, LightingUsage, rene
     if LightingUsage != 'n':
         DataFrame['LightingUsage'] = 1
 
-    DataFrame['SquareFootage'] = squareFootage
-    DataFrame['RenewableEnergy'] = renewable
+    DataFrame['SquareFootage'] = int(squareFootage)
+    DataFrame['RenewableEnergy'] = float(renewable)
     DataFrame['DayOfWeek'] = DataFrame['Timestamp'].dt.day_name()
     DataFrame['Holiday'] = 'No'
     DataFrame['EnergyConsumption'] = 0
@@ -657,8 +663,34 @@ def CalculateCosts(predictions, BuildingDataFrame, lat, lon):
     DataDataframe['predictions'] = predictions
     DataDataframe['CostVAT'] = DataDataframe['value_inc_vat'] * DataDataframe['predictions']
     DataDataframe['CostEXCVAT'] = DataDataframe['value_exc_vat'] * DataDataframe['predictions']
+    print("Cost statistics:")
+    print("Average cost per hour with VAT: £" + str((DataDataframe['CostVAT'].mean())/100))
+    print("Average cost per hour without VAT: £" + str((DataDataframe['CostEXCVAT'].mean())/100))
+    print("Average cost per day (VAT): £" + str(round(DataDataframe['CostVAT'].sum() / (len(DataDataframe) / 24) / 100, 2)))
+    print("Average cost per week (VAT): £" + str(round(DataDataframe['CostVAT'].sum() / (len(DataDataframe) / 168) / 100, 2)))
+    plt.figure(figsize=(12, 5))
+    plt.plot((DataDataframe['CostVAT']/100), label="predicted cost + VAT", linewidth=1.5, alpha=0.8)
+    plt.plot((DataDataframe['CostEXCVAT']/100), label="predicted raw cost", linewidth=1.5, alpha=0.8)
+    plt.plot((DataDataframe['value_exc_vat']/100), label="cost per KWH", linewidth=1.5, alpha=0.8)
+    plt.plot((DataDataframe['value_inc_vat']/100), label="cost per KWH + VAT", linewidth=1.5, alpha=0.8)
+    plt.title("Cost over time")
+    plt.xlabel("Hours passed")
+    plt.ylabel("£")
+    plt.legend()
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.show()
 
-    #print(DataDataframe)
+def LoadModels():
+    ensDF = pd.read_csv('ensDF.csv')
+    X = ensDF[['XGBoost', 'GRU', 'SVM', 'HourSin', 'HourCos', 'DaySin', 'DayCos']]
+    MetaScaler = preprocessing.StandardScaler()
+    MetaScaler.fit(X)
+    Meta = joblib.load('Meta.pkl')
+    SVM = joblib.load('SVM.pkl')
+    GRU = joblib.load('GRU.pkl')
+    XGBoost = joblib.load('XGBoost.pkl')
+    return MetaScaler, Meta, SVM, GRU, XGBoost
 
 def main():
     # Load raw data
@@ -744,7 +776,7 @@ def main():
     # test data
     Xtest, Ytest = XdfMatched.iloc[MetaEnd:], YflatMatched[MetaEnd:]
     XtestSeq, YtestSeq = Xsequences[MetaEnd:], Ysequences[MetaEnd:]
-
+    global Meta
     while True:
         print("\n=== Energy Consumption Prediction Model ===")
         print("1. Train the model")
@@ -824,6 +856,8 @@ def main():
             predictions = Meta.predict(MetaScaler.transform(ensDF[['XGBoost', 'GRU', 'SVM',
                'HourSin', 'HourCos', 'DaySin', 'DayCos']]))
 
+            ensDF.to_csv('ensDF.csv', index=False)
+
             mse = mean_squared_error(UnscaledYTest, predictions)
             mae = mean_absolute_error(UnscaledYTest, predictions)
             r2 = r2_score(UnscaledYTest, predictions)
@@ -833,6 +867,8 @@ def main():
             print(f"R2: {r2}")
 
             plotPredictionsvsReal(UnscaledYTest, predictions)
+
+            joblib.dump(Meta, 'Meta.pkl')
 
             input("Press Enter to continue...")
 
@@ -894,6 +930,8 @@ def main():
             params["Time"] = setTime()
             #holidays will be set to all 'no' for now.
             BuildingDataFrame, lat, lon = GenerateBuildingDataframe(**params)
+            if Meta == None:
+                MetaScaler, Meta, SVM, GRU, XGBoost = LoadModels()
             MetaForecast = Forecast(BuildingDataFrame, XGBoost, GRU, SVM, Meta, MetaScaler, MinMaxScalerX, MinMaxScalerY, columns, Ytrain)
             PlottableForecast = pd.Series(MetaForecast)
             plt.figure(figsize=(15, 6))
@@ -901,6 +939,8 @@ def main():
             plt.plot(PlottableForecast.rolling(window=168).mean(), color='red', linewidth=2, label='Weekly average')
             plt.ylabel("Energy Consumption (kWh)")
             plt.show()
+
+            CalculateCosts(MetaForecast, BuildingDataFrame, lat, lon)
 
         elif choice == '4':
             Building = ListBuildings()
@@ -922,6 +962,8 @@ def main():
                     params['HVACupper'] = int(Building['HVACupper'])
             params["Time"] = setTime()
             BuildingDataFrame, lat, lon = GenerateBuildingDataframe(**params)
+            if Meta == None:
+                MetaScaler, Meta, SVM, GRU, XGBoost = LoadModels()
             MetaForecast = Forecast(BuildingDataFrame, XGBoost, GRU, SVM, Meta,MetaScaler, MinMaxScalerX, MinMaxScalerY, columns, Ytrain)
             PlottableForecast = pd.Series(MetaForecast)
             plt.figure(figsize=(15, 6))
@@ -933,13 +975,11 @@ def main():
             pd.DataFrame(MetaForecast).to_csv('forecast.csv', index=False)
             pd.DataFrame(PlottableForecast).to_csv('plottable.csv', index=False)
 
+            CalculateCosts(MetaForecast, BuildingDataFrame, lat, lon)
+
         elif choice == '5':
             print("Exiting...")
             break
-        elif choice == '6':
-            print("DEBUG: testing price analysis\nTest 1: importing octopus energy prices: ")
-            print(CalculateCosts(MetaForecast, BuildingDataFrame, lat, lon))
-
         else:
             print("Invalid choice. Please try again.")
 
