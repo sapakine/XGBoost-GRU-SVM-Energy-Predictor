@@ -1,5 +1,6 @@
 import csv
 import datetime
+import random
 import joblib
 import xgboost
 import numpy as np
@@ -26,87 +27,137 @@ GRU = None
 SVM = None
 Meta = None
 
-def preprocessDataset(data: pd.DataFrame, window: int = 12, WeekendToggle: bool = True) -> pd.DataFrame:
-    data = data.copy()
+def DataFrameOperations():
+    # merge dataset tables
+    print("merging tables...")
+    DataFrame = pd.read_csv("archive/ashrae-energy-prediction/train.csv")
+    DataFrame = DataFrame.merge(pd.read_csv("archive/ashrae-energy-prediction/building_metadata.csv"), on='building_id',how='left')
+    DataFrame = DataFrame.merge(pd.read_csv("archive/ashrae-energy-prediction/weather_train.csv"),on=['site_id', 'timestamp'], how='left')
+
+    #find mean energy usage values across different building size bands (for forecasting).
+    cutoffs = [0, 100, 1000, 5000, 10000, 25000, 50000, 10000000000]
+    labels = ['0-100', '100-1000', '1000-5000', '5000-10000', '10000-25000', '25000-50000','50000+']
+    DataFrame['SizeSortedMeans'] = pd.cut(DataFrame['square_feet'], bins=cutoffs, labels=labels)
+    SizeSortedMeans = DataFrame.groupby('SizeSortedMeans')['meter_reading'].mean().to_dict()
+    DataFrame = DataFrame.drop(columns=['SizeSortedMeans'])
+
+    print("dropping unnecassery data...")
+    #tried sampling only one building group, but this led to the model having weird predictions for other building types.
+    #Dataset too big to reasonably train on everything, so instead take a sample of each building group to train on.
+    #+drop site 0 because they don't record in KWH
+    DataFrame = DataFrame[DataFrame['site_id'] != 0]
+    BuildingSample = []
+    sampled = []
+    primaryUseArray = ['Education', 'Lodging/residential', 'Entertainment/public assembly', 'Public services', 'Office']
+    for BuildingType in primaryUseArray:
+        buildings = DataFrame[DataFrame['primary_use'] == BuildingType]['building_id'].unique()
+        n = min(10, len(buildings))
+        chosen = pd.Series(buildings).sample(n=n, random_state=42).tolist()
+        BuildingSample.extend(chosen)
+
+    DataFrame = DataFrame[DataFrame['building_id'].isin(BuildingSample)].copy()
+    DataFrame = DataFrame.sort_values(['building_id', 'timestamp']).reset_index(drop=True)
+
+    # !!TEMP!! drop extra weather columns. I can pull this data from API, so these will be reintegrated eventually
+    DataFrame = DataFrame.drop(
+        columns=['cloud_coverage', 'dew_temperature', 'precip_depth_1_hr', 'sea_level_pressure', 'wind_direction',
+                 'wind_speed'])
+    DataFrame['air_temperature'] = DataFrame['air_temperature'].ffill().bfill()
+
+    # metre types other than 0 aren't electricity.
+    DataFrame = DataFrame[DataFrame['meter'] == 0]
+    DataFrame = DataFrame.sort_values('timestamp').reset_index(drop=True)
+    DataFrame = DataFrame.drop(columns=['site_id', 'meter'])
+    # handle floors + year built. Lotta NAN'S here, so fill with the averages of their building types.
+    print("handling NAN values for floors/year built...")
+    for BuildingType in DataFrame['primary_use'].unique():
+        mask = DataFrame['primary_use'] == BuildingType
+        floorMedian = DataFrame.loc[mask, 'floor_count'].median()
+        yearMedian = DataFrame.loc[mask, 'year_built'].median()
+        if pd.isna(floorMedian):
+            floorMedian = floorMedian
+        if pd.isna(yearMedian):
+            yearMedian = yearMedian
+        DataFrame.loc[mask & DataFrame['floor_count'].isna(), 'floor_count'] = floorMedian
+        DataFrame.loc[mask & DataFrame['year_built'].isna(), 'year_built'] = yearMedian
+
+    # now, to handle the building types. Turn them all into their own columns, and make it a binary 1/0 if that building is that type.
+    Types = DataFrame['primary_use'].unique()
+    print("assigning building types...")
+    for BuildingType in Types:
+        DataFrame['primary_use_' + BuildingType] = (DataFrame['primary_use'] == BuildingType).astype(int)
+    DataFrame = DataFrame.drop(columns=['primary_use'])
+    return DataFrame, SizeSortedMeans
+
+def preprocessDataset(DataFrame, window: int = 12):
+    print("Preprocessing...\n=====================================")
 
     #add in hours and month columns. dates already exist, but trying to see if the AI will see more of a connection if it's made explicit.
-    data['Timestamp'] = pd.to_datetime(data['Timestamp'])
-    data['Hour'] = data['Timestamp'].dt.hour
-    data['Month'] = data['Timestamp'].dt.month
-    data['MonthSin'] = np.sin(2 * np.pi * data['Month'] / 12)
-    data['MonthCos'] = np.cos(2 * np.pi * data['Month'] / 12)
-    data = data.drop(columns=['Month'])
+    print("timestamp cyclical encoding and extra columns making...")
+    DataFrame['timestamp'] = pd.to_datetime(DataFrame['timestamp'])
+    DataFrame['Hour'] = DataFrame['timestamp'].dt.hour
+    DataFrame['Month'] = DataFrame['timestamp'].dt.month
+    DataFrame['MonthSin'] = np.sin(2 * np.pi * DataFrame['Month'] / 12)
+    DataFrame['MonthCos'] = np.cos(2 * np.pi * DataFrame['Month'] / 12)
+    DataFrame = DataFrame.drop(columns=['Month'])
     #cyclical encoding (map onto circle) better represents the day cycles.
-    data['HourSin'] = np.sin(2 * np.pi * data['Hour'] / 24)
-    data['HourCos'] = np.cos(2 * np.pi * data['Hour'] / 24)
-    data = data.drop(columns=['Hour'])
-
-    if 'HVACUsage' in data.columns and data['HVACUsage'].dtype == 'object':
-        data['HVACUsage'] = data['HVACUsage'].replace({'Off': 0, 'On': 1})
-    if 'LightingUsage' in data.columns and data['LightingUsage'].dtype == 'object':
-        data['LightingUsage'] = data['LightingUsage'].replace({'Off': 0, 'On': 1})
+    DataFrame['HourSin'] = np.sin(2 * np.pi * DataFrame['Hour'] / 24)
+    DataFrame['HourCos'] = np.cos(2 * np.pi * DataFrame['Hour'] / 24)
+    DataFrame = DataFrame.drop(columns=['Hour'])
 
     # decision tree can't see the past like GRU can. solution? add columns with values shifted back by one.
     def shiftrow(ColumnName: str, df: pd.DataFrame) -> pd.DataFrame:
         shift = [1, 2, 12, 24, 168]
         for i in shift:
             ColName = f"{ColumnName}Shifted{i}"
-            df[ColName] = df[ColumnName].shift(i)
-            data[ColName] = data[ColName].fillna(data[ColName].mean())
+            if 'building_id' in df.columns:
+                #in the first round, group the data to the correct building or it's just confusing
+                df[ColName] = df.groupby('building_id')[ColumnName].shift(i)
+            else:
+                df[ColName] = df[ColumnName].shift(i)
+            df[ColName] = df[ColName].fillna(df[ColName].mean())
         return df
 
     # I was smoothing energy consumption for some reason. No wonder the model couldn't predict energy far beyond the mean.
     # I've removed it, but am adding in an 'energy trend' column so the AI gets a bit of a hand in predictions.
-    data['EnergyTrend'] = data['EnergyConsumption'].rolling(window=window, center=False, min_periods=1).mean()
+    DataFrame['EnergyTrend'] = DataFrame['meter_reading'].rolling(window=window, center=False, min_periods=1).mean()
 
-    data = shiftrow("Temperature", data)
-    data = shiftrow("Humidity", data)
-    data = shiftrow("RenewableEnergy", data)
-    data = shiftrow("EnergyConsumption", data)
-    data = shiftrow("EnergyTrend", data)
-    data = data.drop(columns=['EnergyTrend'])
+    print("making shifted columns...")
+    #DataFrame = shiftrow("air_temperature", DataFrame)
+    #DataFrame = shiftrow("meter_reading", DataFrame)
+    #DataFrame = shiftrow("EnergyTrend", DataFrame)
+    DataFrame = DataFrame.drop(columns=['EnergyTrend'])
 
 
     #moved this after shifting rows, to see if that has an effect.
-    ColumnsToSmooth = ['Temperature', 'Humidity', 'RenewableEnergy']
+    print("smoothing columns...")
+    ColumnsToSmooth = ['air_temperature']
     for col in ColumnsToSmooth:
-        if col in data.columns:
-            filled = data[col].bfill()
+        if col in DataFrame.columns:
+            filled = DataFrame[col].bfill()
             # was reviewing for data leaks, and found one! center = True leaks data! changed to center = False.
             smoothed = filled.rolling(window=window, center=False, min_periods=1).mean()
-            data[col] = smoothed.fillna(filled)
+            DataFrame[col] = smoothed.fillna(filled)
 
-    def WordsToData(colname, mapping):
-        data[colname] = data[colname].replace(mapping)
-        #Fill any NA values with int 0.
-        data[colname] = pd.to_numeric(data[colname], errors='coerce')
-        data[colname] = data[colname].fillna(0).astype(int)
-
-    #check if the data is numeric or not (writing these if statements is easier than rewriting some of the later logic in this code, I forgot its initially stored as 'Off' and 'On' in the dataset.)
-    if not isinstance(data['HVACUsage'].iloc[0], (int, np.integer)):
-        WordsToData('HVACUsage', {'Off': 0, 'On': 1})
-    if not isinstance(data['LightingUsage'].iloc[0], (int, np.integer)):
-        WordsToData('LightingUsage', {'Off': 0, 'On': 1})
-    WordsToData('Holiday', {'No': 0, 'Yes': 1})
-
-    data['DayOfWeek'] = data['Timestamp'].dt.day_name()
+    print("more timestamp encoding and column making...")
+    DataFrame['DayOfWeek'] = DataFrame['timestamp'].dt.day_name()
     daymap = {'Monday': 1, 'Tuesday': 2, 'Wednesday': 3, 'Thursday': 4, 'Friday': 5, 'Saturday': 6, 'Sunday': 7}
-    data['DayOfWeek'] = data['DayOfWeek'].replace(daymap)
+    DataFrame['DayOfWeek'] = DataFrame['DayOfWeek'].replace(daymap)
     #to emulate the old weekend column, add a column to show if its the weekend or not
-    data['IsWeekend'] = data['Timestamp'].dt.dayofweek >= 5
+    DataFrame['IsWeekend'] = DataFrame['timestamp'].dt.dayofweek >= 5
     #holding days like this is inferior to cyclically encoding them, now that I know what that is. Use this old code to help construct
     #the cyclical encoding, and then drop this redundant column.
-    data['DaySin'] = np.sin(2 * np.pi * data['DayOfWeek'] / 7)
-    data['DayCos'] = np.cos(2 * np.pi * data['DayOfWeek'] / 7)
-    data = data.drop(columns=['DayOfWeek'])
+    DataFrame['DaySin'] = np.sin(2 * np.pi * DataFrame['DayOfWeek'] / 7)
+    DataFrame['DayCos'] = np.cos(2 * np.pi * DataFrame['DayOfWeek'] / 7)
+    DataFrame = DataFrame.drop(columns=['DayOfWeek'])
     #also add + cyclycally encode the week.
-    data['WeekOfYear'] = data['Timestamp'].dt.isocalendar().week.astype(int)
-    data['WeekSin'] = np.sin(2 * np.pi * data['WeekOfYear'] / 52)
-    data['WeekCos'] = np.cos(2 * np.pi * data['WeekOfYear'] / 52)
-    data = data.drop(columns=['WeekOfYear'])
-    #drop any new NA values that may have occured.
-    data = data.dropna().reset_index(drop=True)
-    return data
+    DataFrame['WeekOfYear'] = DataFrame['timestamp'].dt.isocalendar().week.astype(int)
+    DataFrame['WeekSin'] = np.sin(2 * np.pi * DataFrame['WeekOfYear'] / 52)
+    DataFrame['WeekCos'] = np.cos(2 * np.pi * DataFrame['WeekOfYear'] / 52)
+    DataFrame = DataFrame.drop(columns=['WeekOfYear'])
+    if 'building_id' in DataFrame.columns:
+        DataFrame = DataFrame.drop(columns=['building_id'])
+    return DataFrame
 
 def splitLine(line):
     lineArray = []
@@ -316,6 +367,10 @@ def TrainSVM(Xtrain, Ytrain, Xtest, Ytest,MinMaxScalerY):
     print("\nTraining SVM model...")
     model = svm.SVR()
 
+    #take a sample of the sample for SVM becAuse it takes a while
+    XtrainSampled = Xtrain.iloc[-150000:]
+    YtrainSampled = Ytrain[-150000:]
+
     choice = input("Would you like to grid search parameters? [y/n]: ")
     if choice == 'y':
         GridSearchGrid = {
@@ -335,7 +390,7 @@ def TrainSVM(Xtrain, Ytrain, Xtest, Ytest,MinMaxScalerY):
             verbose=2
         )
 
-        Search.fit(Xtrain, Ytrain)
+        Search.fit(XtrainSampled, YtrainSampled)
         model = Search.best_estimator_
 
         print("\nBest Parameters: " + str(Search.best_params_))
@@ -343,7 +398,7 @@ def TrainSVM(Xtrain, Ytrain, Xtest, Ytest,MinMaxScalerY):
     else:
         #Best Parameters: {'C': 10, 'epsilon': 0.05, 'gamma': 0.01, 'kernel': 'rbf'}
         model = svm.SVR(C = 10, epsilon = 0.05, gamma = 0.01, kernel = 'rbf')
-        model.fit(Xtrain, Ytrain)
+        model.fit(XtrainSampled, YtrainSampled)
 
     predictions = model.predict(Xtest)
 
@@ -388,7 +443,7 @@ def trainMetaLearner(ensDF):
 def GenerateBuildingDataframe(Time,squareFootage, Occupancy, LightingUsage, renewable, address, OperatingHoursExist, HVACexists, OperatingHoursStart = None, OperatingHoursEnd = None, HVACconstant = None, HVAClower = None, HVACupper = None):
     #8760 periods = 1 year.
     dates = pd.date_range(start='2025-01-01 00:00:00', periods=Time, freq='h')
-    DataFrame = pd.DataFrame({'Timestamp': dates})
+    DataFrame = pd.DataFrame({'timestamp': dates})
 
     #for actual weather, first use GeoPy library to convert the address to coordinates
     geolocator = Nominatim(user_agent="Energy Forecaster")
@@ -405,8 +460,8 @@ def GenerateBuildingDataframe(Time,squareFootage, Occupancy, LightingUsage, rene
 
     #get the start and end dates as the first and final timestamp in the dataframe.
     #Openmeteo wants 'year-month-day' format, so reduce the dates to these.
-    start = DataFrame['Timestamp'].min().strftime('%Y-%m-%d')
-    end = DataFrame['Timestamp'].max().strftime('%Y-%m-%d')
+    start = DataFrame['timestamp'].min().strftime('%Y-%m-%d')
+    end = DataFrame['timestamp'].max().strftime('%Y-%m-%d')
 
     url = "https://archive-api.open-meteo.com/v1/archive"
     params = {
@@ -414,7 +469,7 @@ def GenerateBuildingDataframe(Time,squareFootage, Occupancy, LightingUsage, rene
         "longitude": lon,
         "start_date": start,
         "end_date": end,
-        "hourly": ["temperature_2m","relative_humidity_2m","is_day"],
+        "hourly": ["temperature_2m"],
         "timezone": "auto"
     }
     responses = openmeteo.weather_api(url, params=params)
@@ -423,96 +478,78 @@ def GenerateBuildingDataframe(Time,squareFootage, Occupancy, LightingUsage, rene
     hourly = response.Hourly()
 
     Weatherdata = pd.DataFrame({
-        "Temperature": hourly.Variables(0).ValuesAsNumpy(),
-        "Humidity": hourly.Variables(1).ValuesAsNumpy(),
-        #flip the day values by subtracting them from 1.
-        "is_day": 1 - hourly.Variables(2).ValuesAsNumpy()
+        "air_temperature": hourly.Variables(0).ValuesAsNumpy()
     })
     Weatherdata = Weatherdata.iloc[:len(DataFrame)]
     DataFrame = pd.concat([Weatherdata,DataFrame], axis=1)
-    DataFrame['Occupancy'] = Occupancy
-    #lighting based on daylight hours + operating hours. If 24/7, lighting is just constant.
-    DataFrame = DataFrame.rename(columns={"is_day": "LightingUsage"})
-    DataFrame['HVACUsage'] = 0
-    if OperatingHoursExist == 'n':
-        OperatingHoursStart = int(OperatingHoursStart)
-        OperatingHoursEnd = int(OperatingHoursEnd)
-        hours = DataFrame['Timestamp'].dt.hour
-        #find the timestamps that fit operating hours (accounting for hours crossing over midnight)
-        if OperatingHoursStart < OperatingHoursEnd:
-            operating = (hours >= OperatingHoursStart) & (hours < OperatingHoursEnd)
+
+    DataFrame['square_feet'] = int(squareFootage)
+    DataFrame['DayOfWeek'] = DataFrame['timestamp'].dt.day_name()
+    DataFrame['floor_count'] = int(input("Please input number of floors: "))
+    DataFrame['year_built'] = int(input("Please input year built: "))
+    DataFrame['meter_reading'] = 0
+
+    choice = input("Please input building primary use [1: Education, 2: Lodging/Residential, 3: Entertainment/public assembly, 4: Public Services, 5: Office]: ")
+    primaryUseArray = ['primary_use_Education', 'primary_use_Lodging/residential','primary_use_Entertainment/public assembly', 'primary_use_Public services', 'primary_use_Office']
+    errorCheck = True
+    for idx, col in enumerate(primaryUseArray):
+        if str(idx + 1) == choice:
+            DataFrame[col] = 1
+            errorCheck = False
         else:
-            operating = (hours >= OperatingHoursStart) | (hours < OperatingHoursEnd)
-
-        DataFrame.loc[~operating, ['LightingUsage', 'Occupancy']] = 0
-        if HVACexists == 'y':
-            DataFrame['HVACUsage'] = 1
-            if HVACconstant == 'n':
-                DataFrame.loc[~operating, 'HVACUsage'] = 0
-                overheat = DataFrame['Temperature'] > int(HVACupper)
-                overcool = DataFrame['Temperature'] < int(HVAClower)
-                DataFrame.loc[~(overheat | overcool), 'HVACUsage'] = 0
-
-    if LightingUsage != 'n':
-        DataFrame['LightingUsage'] = 1
-
-    DataFrame['SquareFootage'] = int(squareFootage)
-    DataFrame['RenewableEnergy'] = float(renewable)
-    DataFrame['DayOfWeek'] = DataFrame['Timestamp'].dt.day_name()
-    DataFrame['Holiday'] = 'No'
-    DataFrame['EnergyConsumption'] = 0
+            DataFrame[col] = 0
+    if errorCheck:
+        print("ERROR WARNING: primary use designation failed")
 
     #preprocess
-    DataFrame = preprocessDataset(DataFrame,3,True)
+    DataFrame = preprocessDataset(DataFrame,3)
 
     #for debugging purposes
     DataFrame.to_csv("Data.csv")
 
     return DataFrame, lat, lon
 
-def Forecast(DataFrame, XGBoost, GRU, SVM, Meta, MetaScaler, MinMaxScalerX, MinMaxScalerY, columns, Ytrain):
+def Forecast(SizeSortedMeans, DataFrame, XGBoost, GRU, SVM, Meta, MetaScaler, MinMaxScalerX, MinMaxScalerY, columns, Ytrain):
     DF = DataFrame.copy()
     #store the predictions in an array because dataframes are too slow for the scale of this.
     #initialise the array with mean values of tempurature from training dataset. functionally this only really affects the first value.
     #if set to 0, the AI will assume that in one hour its gone from zero to a really high number and will give a bad prediction which is why the mean is used.
     #(inverse transformed mean cos its scaled)
-    mean = MinMaxScalerY.inverse_transform([[Ytrain.mean()]])[0][0]
+    Size = DataFrame['square_feet'].iloc[0]
+    cutoffs = [0, 100, 1000, 5000, 10000, 25000, 10000000000]
+    labels = ['0-100', '100-1000', '1000-5000', '5000-10000', '10000-25000', '25000-50000','50000+']
+
+    mean = list(SizeSortedMeans.values())[0]
+    for i, label in enumerate(labels):
+        if cutoffs[i] <= Size:
+            mean = SizeSortedMeans.get(label, mean)
+
     predictions = np.full(len(DF), mean)
     EnergyTrend = np.full(len(DF), mean)
-    DF['EnergyConsumptionShifted1'] = mean
-    DF['EnergyConsumptionShifted2'] = mean
-    DF['EnergyConsumptionShifted12'] = mean
-    DF['EnergyConsumptionShifted24'] = mean
-    DF['EnergyConsumptionShifted168'] = mean
-    DF['EnergyTrendShifted1'] = mean
-    DF['EnergyTrendShifted2'] = mean
-    DF['EnergyTrendShifted12'] = mean
-    DF['EnergyTrendShifted24'] = mean
-    DF['EnergyTrendShifted168'] = mean
-    #this is much slower than doing everything in a batch like before, but allows the shifted values to be stored which is important for the models.
-    #fill the shifted columns with mean values so that the GRU doesn't freak out.
-    for i in range(24):
-        for s in [1, 2, 12, 24, 168]:
-            DF.at[i, ('EnergyConsumptionShifted'+str(s))] = mean
-            DF.at[i, ('EnergyTrendShifted'+str(s))] = mean
+    # fill the shifted columns with mean values so that the GRU doesn't freak out.
 
+    #for i in range(24):
+    #    for s in [1, 2, 12, 24, 168]:
+    #        DF.at[i, ('meter_readingShifted' + str(s))] = mean
+    #        DF.at[i, ('EnergyTrendShifted' + str(s))] = mean
+    #
     for i in range(24, len(DF)):
-        #start actually predicting and filling in the shifted columns with real predicted values.
-        DF.at[i, 'EnergyConsumptionShifted1'] = predictions[i - 1]
-        DF.at[i, 'EnergyConsumptionShifted2'] = predictions[i - 2]
-        DF.at[i, 'EnergyConsumptionShifted12'] = predictions[max(0, i - 12)]
-        DF.at[i, 'EnergyConsumptionShifted24'] = predictions[max(0, i - 24)]
-        DF.at[i, 'EnergyConsumptionShifted168'] = predictions[max(0, i - 168)]
-
-        #find the trend. First, set the window.
-        CurWindow = predictions[max(0, i-12):i]
-        Trend = np.mean(CurWindow)
-        DF.at[i, 'EnergyTrendShifted1'] = EnergyTrend[i - 1]
-        DF.at[i, 'EnergyTrendShifted2'] = EnergyTrend[i - 2]
-        DF.at[i, 'EnergyTrendShifted12'] = EnergyTrend[max(0, i - 12)]
-        DF.at[i, 'EnergyTrendShifted24'] = EnergyTrend[max(0, i - 24)]
-        DF.at[i, 'EnergyTrendShifted168'] = EnergyTrend[max(0, i - 168)]
-        EnergyTrend[i] = Trend
+    #    #start actually predicting and filling in the shifted columns with real predicted values.
+    #    DF.at[i, 'meter_readingShifted1'] = predictions[i - 1]
+    #    DF.at[i, 'meter_readingShifted2'] = predictions[i - 2]
+    #    DF.at[i, 'meter_readingShifted12'] = predictions[max(0, i - 12)]
+    #    DF.at[i, 'meter_readingShifted24'] = predictions[max(0, i - 24)]
+    #    DF.at[i, 'meter_readingShifted168'] = predictions[max(0, i - 168)]
+    #
+    #    #find the trend. First, set the window.
+    #    CurWindow = predictions[max(0, i-12):i]
+    #    Trend = np.mean(CurWindow)
+    #    DF.at[i, 'EnergyTrendShifted1'] = EnergyTrend[i - 1]
+    #    DF.at[i, 'EnergyTrendShifted2'] = EnergyTrend[i - 2]
+    #    DF.at[i, 'EnergyTrendShifted12'] = EnergyTrend[max(0, i - 12)]
+    #   DF.at[i, 'EnergyTrendShifted24'] = EnergyTrend[max(0, i - 24)]
+    #    DF.at[i, 'EnergyTrendShifted168'] = EnergyTrend[max(0, i - 168)]
+    #    EnergyTrend[i] = Trend
 
         #grab the current row + the GRU window
         Current = DF.iloc[[i]][columns]
@@ -545,10 +582,7 @@ def Forecast(DataFrame, XGBoost, GRU, SVM, Meta, MetaScaler, MinMaxScalerX, MinM
             'WeekCos': [DF.at[i, 'WeekCos']],
             'MonthSin': [DF.at[i, 'MonthSin']],
             'MonthCos': [DF.at[i, 'MonthCos']],
-            'Temperature': [DF.at[i, 'Temperature']],
-            'Occupancy': [DF.at[i, 'Occupancy']],
-            'HVACUsage': [DF.at[i, 'HVACUsage']],
-            'LightingUsage': [DF.at[i, 'LightingUsage']],
+            'air_temperature': [DF.at[i, 'air_temperature']],
             'IsWeekend': [DF.at[i, 'IsWeekend']]
         })
         Forecast = Meta.predict(MetaScaler.transform(Input[['XGBoost', 'GRU', 'SVM',
@@ -559,7 +593,7 @@ def Forecast(DataFrame, XGBoost, GRU, SVM, Meta, MetaScaler, MinMaxScalerX, MinM
         predictions[i] = max(0.0, Forecast)
 
     #the first 24 hours are temp so just throw them away. throw away the next day of data too to give the predictions time to settle.
-    return predictions[49:]
+    return predictions[100:]
 
 def WriteCSVHeaders():
     #just for development, writes headers in the csv
@@ -637,9 +671,9 @@ def CalculateCosts(predictions, BuildingDataFrame, lat, lon):
     TariffCode = "E-1R-"+ProductCode+"-"+ RegionCode[0]['group_id'].strip('_')
     #cut the dataframe to match predictions.
     BuildingDataFrame = BuildingDataFrame.iloc[-len(predictions):].copy()
-    First = BuildingDataFrame['Timestamp'].iloc[0]
+    First = BuildingDataFrame['timestamp'].iloc[0]
     FirstString = First.strftime("%Y-%m-%dT%H:%M:%SZ")
-    Last = BuildingDataFrame['Timestamp'].iloc[-1] + pd.Timedelta(hours=1)
+    Last = BuildingDataFrame['timestamp'].iloc[-1] + pd.Timedelta(hours=1)
     LastString = Last.strftime("%Y-%m-%dT%H:%M:%SZ")
     url = str("https://api.octopus.energy/v1/products/"+ProductCode+"/electricity-tariffs/"+TariffCode+"/standard-unit-rates/"+"?period_from="+FirstString+"&period_to="+LastString)
     #fetch the results one page at a time, tried setting the page limit to max but it just didn't work. This is more robust anyway.
@@ -661,18 +695,18 @@ def CalculateCosts(predictions, BuildingDataFrame, lat, lon):
     DataDataframe = DataDataframe.iloc[:min(len(DataDataframe), len(predictions))]
     predictions = predictions[:min(len(DataDataframe), len(predictions))]
     DataDataframe['predictions'] = predictions
-    DataDataframe['CostVAT'] = DataDataframe['value_inc_vat'] * DataDataframe['predictions']
-    DataDataframe['CostEXCVAT'] = DataDataframe['value_exc_vat'] * DataDataframe['predictions']
+    DataDataframe['CostVAT'] = (DataDataframe['value_inc_vat']/100) * DataDataframe['predictions']
+    DataDataframe['CostEXCVAT'] = (DataDataframe['value_exc_vat']/100) * DataDataframe['predictions']
     print("Cost statistics:")
-    print("Average cost per hour with VAT: £" + str((DataDataframe['CostVAT'].mean())/100))
-    print("Average cost per hour without VAT: £" + str((DataDataframe['CostEXCVAT'].mean())/100))
-    print("Average cost per day (VAT): £" + str(round(DataDataframe['CostVAT'].sum() / (len(DataDataframe) / 24) / 100, 2)))
-    print("Average cost per week (VAT): £" + str(round(DataDataframe['CostVAT'].sum() / (len(DataDataframe) / 168) / 100, 2)))
+    print("Average cost per hour with VAT: £" + str(DataDataframe['CostVAT'].mean()))
+    print("Average cost per hour without VAT: £" + str(DataDataframe['CostEXCVAT'].mean()))
+    print("Average cost per day (VAT): £" + str(round(DataDataframe['CostVAT'].sum() / (len(DataDataframe) / 24), 2)))
+    print("Average cost per week (VAT): £" + str(round(DataDataframe['CostVAT'].sum() / (len(DataDataframe) / 168), 2)))
     plt.figure(figsize=(12, 5))
-    plt.plot((DataDataframe['CostVAT']/100), label="predicted cost + VAT", linewidth=1.5, alpha=0.8)
-    plt.plot((DataDataframe['CostEXCVAT']/100), label="predicted raw cost", linewidth=1.5, alpha=0.8)
-    plt.plot((DataDataframe['value_exc_vat']/100), label="cost per KWH", linewidth=1.5, alpha=0.8)
-    plt.plot((DataDataframe['value_inc_vat']/100), label="cost per KWH + VAT", linewidth=1.5, alpha=0.8)
+    plt.plot(DataDataframe['CostVAT'], label="predicted cost + VAT", linewidth=1.5, alpha=0.8)
+    #plt.plot(DataDataframe['CostEXCVAT'], label="predicted raw cost", linewidth=1.5, alpha=0.8)
+    #plt.plot(DataDataframe['value_exc_vat'] / 100, label="cost per KWH", linewidth=1.5, alpha=0.8)
+    plt.plot(DataDataframe['value_inc_vat'] / 100, label="cost per KWH + VAT", linewidth=1.5, alpha=0.8)
     plt.title("Cost over time")
     plt.xlabel("Hours passed")
     plt.ylabel("£")
@@ -694,45 +728,43 @@ def LoadModels():
 
 def main():
     # Load raw data
-    raw = pd.read_csv("archive/Energy_consumption.csv")
-    PPData = preprocessDataset(raw, window=3, WeekendToggle=True)
+    DataFrame, SizeSortedMeans = DataFrameOperations()
+    PPData = preprocessDataset(DataFrame, window=3)
     MetaForecast = []
     lat = 1.0
     lon = 1.0
 
-    columns = ['Temperature', 'Humidity', 'SquareFootage', 'Occupancy', 'HVACUsage',
-        'LightingUsage', 'RenewableEnergy', 'DaySin', 'DayCos', 'Holiday',
-        'TemperatureShifted1', 'TemperatureShifted2', 'TemperatureShifted12', 'TemperatureShifted24',
-        'HumidityShifted1', 'HumidityShifted2', 'HumidityShifted12', 'HumidityShifted24',
-        'RenewableEnergyShifted1', 'RenewableEnergyShifted2', 'RenewableEnergyShifted12', 'RenewableEnergyShifted24',
-        'EnergyConsumptionShifted1', 'EnergyConsumptionShifted2', 'EnergyConsumptionShifted12',
-        'EnergyConsumptionShifted24', 'HourSin', 'HourCos','EnergyTrendShifted1',
-        'EnergyTrendShifted2', 'EnergyTrendShifted12', 'EnergyTrendShifted24', 'EnergyTrendShifted168',
-        'TemperatureShifted168','HumidityShifted168','RenewableEnergyShifted168','EnergyConsumptionShifted168',
-        'IsWeekend', 'MonthSin', 'MonthCos', 'WeekSin', 'WeekCos'
+    #columns = [
+    #    'air_temperature', 'square_feet', 'year_built', 'floor_count',
+    #    'DaySin', 'DayCos', 'IsWeekend', 'HourSin', 'HourCos',
+    #    'MonthSin', 'MonthCos', 'WeekSin', 'WeekCos',
+    #    'air_temperatureShifted1', 'air_temperatureShifted2', 'air_temperatureShifted12', 'air_temperatureShifted24',
+    #    'air_temperatureShifted168',
+    #    'meter_readingShifted1', 'meter_readingShifted2', 'meter_readingShifted12', 'meter_readingShifted24',
+    #    'meter_readingShifted168',
+    #    'EnergyTrendShifted1', 'EnergyTrendShifted2', 'EnergyTrendShifted12', 'EnergyTrendShifted24',
+    #    'EnergyTrendShifted168',
+    #]
+
+    columns = [
+        'air_temperature', 'square_feet', 'year_built', 'floor_count',
+        'DaySin', 'DayCos', 'IsWeekend', 'HourSin', 'HourCos',
+        'MonthSin', 'MonthCos', 'WeekSin', 'WeekCos',
     ]
 
+    PrimaryUseCols = [col for col in PPData.columns if col.startswith('primary_use_')]
+    columns = columns + PrimaryUseCols
     X = PPData[columns]
-    Y = PPData['EnergyConsumption'].values.reshape(-1, 1)  # 2D for scaler
+    Y = PPData['meter_reading'].values.reshape(-1, 1)
 
-    cols = ['Temperature', 'Humidity', 'SquareFootage', 'Occupancy', 'HVACUsage',
-        'LightingUsage', 'RenewableEnergy', 'DaySin', 'DayCos', 'Holiday',
-        'TemperatureShifted1', 'TemperatureShifted2', 'TemperatureShifted12', 'TemperatureShifted24',
-        'HumidityShifted1', 'HumidityShifted2', 'HumidityShifted12', 'HumidityShifted24',
-        'RenewableEnergyShifted1', 'RenewableEnergyShifted2', 'RenewableEnergyShifted12', 'RenewableEnergyShifted24',
-        'EnergyConsumptionShifted1', 'EnergyConsumptionShifted2', 'EnergyConsumptionShifted12',
-        'EnergyConsumptionShifted24', 'HourSin', 'HourCos','EnergyTrendShifted1',
-        'EnergyTrendShifted2', 'EnergyTrendShifted12', 'EnergyTrendShifted24', 'EnergyTrendShifted168',
-        'TemperatureShifted168','HumidityShifted168','RenewableEnergyShifted168','EnergyConsumptionShifted168',
-        'IsWeekend', 'MonthSin', 'MonthCos', 'WeekSin', 'WeekCos', 'EnergyConsumption'
-    ]
-    print(PPData[cols].corr()[['EnergyConsumption']])
+    cols = columns + ['meter_reading']
+
+    print(PPData[cols].corr()[['meter_reading']])
 
     #percentage splits
     TrainingEnd = int(len(X) * 0.7)
-    #size of data. 168 is a week of data, and is therefore about the minimum for testing data. Meta doesn't need much, so 100 rows should be fine.
-    TestSize = 168
-    MetaSize = 100
+    TestSize = 5000
+    MetaSize = 5000
 
     # scale so the AI can use
     MinMaxScalerX = preprocessing.MinMaxScaler()
@@ -813,10 +845,7 @@ def main():
             ensDF['WeekCos'] = Unscaled['WeekCos'].values
             ensDF['MonthSin'] = Unscaled['MonthSin'].values
             ensDF['MonthCos'] = Unscaled['MonthCos'].values
-            ensDF['Temperature'] = Unscaled['Temperature'].values
-            ensDF['Occupancy'] = Unscaled['Occupancy'].values
-            ensDF['HVACUsage'] = Unscaled['HVACUsage'].values
-            ensDF['LightingUsage'] = Unscaled['LightingUsage'].values
+            ensDF['Temperature'] = Unscaled['air_temperature'].values
             ensDF['IsWeekend'] = Unscaled['IsWeekend'].values
 
             Meta, MetaScaler = trainMetaLearner(ensDF)
@@ -846,10 +875,7 @@ def main():
                 'WeekCos': UnscaledX['WeekCos'].values,
                 'MonthSin': UnscaledX['MonthSin'].values,
                 'MonthCos': UnscaledX['MonthCos'].values,
-                'Temperature': UnscaledX['Temperature'].values,
-                'Occupancy': UnscaledX['Occupancy'].values,
-                'HVACUsage': UnscaledX['HVACUsage'].values,
-                'LightingUsage': UnscaledX['LightingUsage'].values,
+                'Temperature': UnscaledX['air_temperature'].values,
                 'IsWeekend': UnscaledX['IsWeekend'].values
             })
 
@@ -932,11 +958,11 @@ def main():
             BuildingDataFrame, lat, lon = GenerateBuildingDataframe(**params)
             if Meta == None:
                 MetaScaler, Meta, SVM, GRU, XGBoost = LoadModels()
-            MetaForecast = Forecast(BuildingDataFrame, XGBoost, GRU, SVM, Meta, MetaScaler, MinMaxScalerX, MinMaxScalerY, columns, Ytrain)
+            MetaForecast = Forecast(SizeSortedMeans, BuildingDataFrame, XGBoost, GRU, SVM, Meta, MetaScaler, MinMaxScalerX, MinMaxScalerY, columns, Ytrain)
             PlottableForecast = pd.Series(MetaForecast)
             plt.figure(figsize=(15, 6))
             plt.plot(PlottableForecast,alpha=0.2, color='blue', label='Hourly consumption')
-            plt.plot(PlottableForecast.rolling(window=168).mean(), color='red', linewidth=2, label='Weekly average')
+            plt.plot(PlottableForecast.rolling(window=24).mean(), color='red', linewidth=2, label='Weekly average')
             plt.ylabel("Energy Consumption (kWh)")
             plt.show()
 
@@ -964,11 +990,11 @@ def main():
             BuildingDataFrame, lat, lon = GenerateBuildingDataframe(**params)
             if Meta == None:
                 MetaScaler, Meta, SVM, GRU, XGBoost = LoadModels()
-            MetaForecast = Forecast(BuildingDataFrame, XGBoost, GRU, SVM, Meta,MetaScaler, MinMaxScalerX, MinMaxScalerY, columns, Ytrain)
+            MetaForecast = Forecast(SizeSortedMeans, BuildingDataFrame, XGBoost, GRU, SVM, Meta,MetaScaler, MinMaxScalerX, MinMaxScalerY, columns, Ytrain)
             PlottableForecast = pd.Series(MetaForecast)
             plt.figure(figsize=(15, 6))
             plt.plot(PlottableForecast, alpha=0.2, color='blue', label='Hourly consumption')
-            plt.plot(PlottableForecast.rolling(window=168).mean(), color='red', linewidth=2, label='Weekly average')
+            plt.plot(PlottableForecast.rolling(window=24).mean(), color='red', linewidth=2, label='Weekly average')
             plt.ylabel("Energy Consumption (kWh)")
             plt.show()
 
