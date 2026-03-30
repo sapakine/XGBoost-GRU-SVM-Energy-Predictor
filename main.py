@@ -10,7 +10,7 @@ from sklearn import preprocessing
 from sklearn.linear_model import Ridge
 from sklearn.model_selection import train_test_split, GridSearchCV, TimeSeriesSplit
 from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
-from sklearn import svm
+from sklearn.svm import LinearSVR
 import tensorflow.keras
 from tensorflow.keras import layers
 from geopy.geocoders import Nominatim
@@ -58,11 +58,9 @@ def DataFrameOperations():
     DataFrame = DataFrame[DataFrame['building_id'].isin(BuildingSample)].copy()
     DataFrame = DataFrame.sort_values(['building_id', 'timestamp']).reset_index(drop=True)
 
-    # !!TEMP!! drop extra weather columns. I can pull this data from API, so these will be reintegrated eventually
-    DataFrame = DataFrame.drop(
-        columns=['cloud_coverage', 'dew_temperature', 'precip_depth_1_hr', 'sea_level_pressure', 'wind_direction',
-                 'wind_speed'])
-    DataFrame['air_temperature'] = DataFrame['air_temperature'].ffill().bfill()
+    columns = ['cloud_coverage', 'dew_temperature', 'precip_depth_1_hr', 'sea_level_pressure', 'wind_direction', 'wind_speed', 'air_temperature']
+    for i in columns:
+        DataFrame[i] = DataFrame[i].ffill().bfill()
 
     # metre types other than 0 aren't electricity.
     DataFrame = DataFrame[DataFrame['meter'] == 0]
@@ -142,9 +140,7 @@ def preprocessDataset(DataFrame, window: int = 12):
     print("more timestamp encoding and column making...")
     DataFrame['DayOfWeek'] = DataFrame['timestamp'].dt.day_name()
     daymap = {'Monday': 1, 'Tuesday': 2, 'Wednesday': 3, 'Thursday': 4, 'Friday': 5, 'Saturday': 6, 'Sunday': 7}
-    DataFrame['DayOfWeek'] = DataFrame['DayOfWeek'].replace(daymap)
-    #to emulate the old weekend column, add a column to show if its the weekend or not
-    DataFrame['IsWeekend'] = DataFrame['timestamp'].dt.dayofweek >= 5
+    DataFrame['DayOfWeek'] = pd.to_numeric(DataFrame['DayOfWeek'].replace(daymap), errors='coerce')
     #holding days like this is inferior to cyclically encoding them, now that I know what that is. Use this old code to help construct
     #the cyclical encoding, and then drop this redundant column.
     DataFrame['DaySin'] = np.sin(2 * np.pi * DataFrame['DayOfWeek'] / 7)
@@ -363,21 +359,22 @@ def plotPredictionsvsReal(truey, predy):
     plt.tight_layout()
     plt.show()
 
-def TrainSVM(Xtrain, Ytrain, Xtest, Ytest,MinMaxScalerY):
+def TrainSVM(Xtrain, Ytrain, Xtest, Ytest,MinMaxScalerY, SVMColumns):
     print("\nTraining SVM model...")
-    model = svm.SVR()
+    model = LinearSVR()
 
+    #reduce down to just the columns SVM is training on
+    Xtrain = Xtrain[SVMColumns]
+    Xtest = Xtest[SVMColumns]
     #take a sample of the sample for SVM becAuse it takes a while
-    XtrainSampled = Xtrain.iloc[-150000:]
-    YtrainSampled = Ytrain[-150000:]
+    XtrainSampled = Xtrain.iloc[-50000:]
+    YtrainSampled = Ytrain[-50000:]
 
     choice = input("Would you like to grid search parameters? [y/n]: ")
     if choice == 'y':
         GridSearchGrid = {
-            'kernel': ['rbf'],
             'C': [0.1, 1, 10, 100],
             'epsilon': [0.01, 0.05, 0.1, 0.2],
-            'gamma': ['scale', 'auto', 0.1, 0.01]
         }
 
         Split = TimeSeriesSplit(n_splits=5)
@@ -397,7 +394,7 @@ def TrainSVM(Xtrain, Ytrain, Xtest, Ytest,MinMaxScalerY):
 
     else:
         #Best Parameters: {'C': 10, 'epsilon': 0.05, 'gamma': 0.01, 'kernel': 'rbf'}
-        model = svm.SVR(C = 10, epsilon = 0.05, gamma = 0.01, kernel = 'rbf')
+        model = LinearSVR(C = 10, epsilon = 0.05)
         model.fit(XtrainSampled, YtrainSampled)
 
     predictions = model.predict(Xtest)
@@ -421,6 +418,8 @@ def trainMetaLearner(ensDF):
 
     MetaScaler = preprocessing.StandardScaler()
     Xscaled = MetaScaler.fit_transform(X)
+    #save metascaler
+    joblib.dump(MetaScaler, 'MetaScaler.pkl')
 
     choice = input("Would you like to grid search parameters? [y/n]: ")
     if choice == 'y':
@@ -440,7 +439,7 @@ def trainMetaLearner(ensDF):
 
     return MetaModel, MetaScaler
 
-def GenerateBuildingDataframe(Time,squareFootage, Occupancy, LightingUsage, renewable, address, OperatingHoursExist, HVACexists, OperatingHoursStart = None, OperatingHoursEnd = None, HVACconstant = None, HVAClower = None, HVACupper = None):
+def GenerateBuildingDataframe(SVMColumns,Time,squareFootage, Occupancy, LightingUsage, renewable, address, OperatingHoursExist, HVACexists, OperatingHoursStart = None, OperatingHoursEnd = None, HVACconstant = None, HVAClower = None, HVACupper = None):
     #8760 periods = 1 year.
     dates = pd.date_range(start='2025-01-01 00:00:00', periods=Time, freq='h')
     DataFrame = pd.DataFrame({'timestamp': dates})
@@ -464,12 +463,15 @@ def GenerateBuildingDataframe(Time,squareFootage, Occupancy, LightingUsage, rene
     end = DataFrame['timestamp'].max().strftime('%Y-%m-%d')
 
     url = "https://archive-api.open-meteo.com/v1/archive"
+
+    #'cloud_coverage', 'dew_temperature', 'precip_depth_1_hr', 'sea_level_pressure', 'wind_direction','wind_speed'
     params = {
         "latitude": lat,
         "longitude": lon,
         "start_date": start,
         "end_date": end,
-        "hourly": ["temperature_2m"],
+        "wind_speed_unit": "ms",
+        "hourly": ["temperature_2m", "cloudcover", "dewpoint_2m", "precipitation", "pressure_msl", "winddirection_10m", "windspeed_10m"],
         "timezone": "auto"
     }
     responses = openmeteo.weather_api(url, params=params)
@@ -478,11 +480,19 @@ def GenerateBuildingDataframe(Time,squareFootage, Occupancy, LightingUsage, rene
     hourly = response.Hourly()
 
     Weatherdata = pd.DataFrame({
-        "air_temperature": hourly.Variables(0).ValuesAsNumpy()
+        "air_temperature": hourly.Variables(0).ValuesAsNumpy(),
+        "cloud_coverage": hourly.Variables(1).ValuesAsNumpy(),
+        "dew_temperature": hourly.Variables(2).ValuesAsNumpy(),
+        "precip_depth_1_hr": hourly.Variables(3).ValuesAsNumpy(),
+        "sea_level_pressure": hourly.Variables(4).ValuesAsNumpy(),
+        "wind_direction": hourly.Variables(5).ValuesAsNumpy(),
+        "wind_speed": hourly.Variables(6).ValuesAsNumpy(),
     })
     Weatherdata = Weatherdata.iloc[:len(DataFrame)]
     DataFrame = pd.concat([Weatherdata,DataFrame], axis=1)
 
+    #convert to Oktas (between 1 and 8, API data is 0-100%)
+    DataFrame['cloud_coverage'] = round(DataFrame['cloud_coverage'] / 100 * 8)
     DataFrame['square_feet'] = int(squareFootage)
     DataFrame['DayOfWeek'] = DataFrame['timestamp'].dt.day_name()
     DataFrame['floor_count'] = int(input("Please input number of floors: "))
@@ -509,7 +519,7 @@ def GenerateBuildingDataframe(Time,squareFootage, Occupancy, LightingUsage, rene
 
     return DataFrame, lat, lon
 
-def Forecast(SizeSortedMeans, DataFrame, XGBoost, GRU, SVM, Meta, MetaScaler, MinMaxScalerX, MinMaxScalerY, columns, Ytrain):
+def Forecast(SizeSortedMeans, DataFrame, XGBoost, GRU, SVM, Meta, MetaScaler, MinMaxScalerX, MinMaxScalerY, columns, SVMColumns, Ytrain):
     DF = DataFrame.copy()
     #store the predictions in an array because dataframes are too slow for the scale of this.
     #initialise the array with mean values of tempurature from training dataset. functionally this only really affects the first value.
@@ -562,12 +572,11 @@ def Forecast(SizeSortedMeans, DataFrame, XGBoost, GRU, SVM, Meta, MetaScaler, Mi
         #decision tree is fussy about column names, so quickly convert to a dataframe
         XGBoostDF = pd.DataFrame(Current, columns=columns)
         XGBoostPrediction = XGBoost.predict(XGBoostDF)
-        SVMPrediction = SVM.predict(XGBoostDF)
 
         #inverse transform back to normal
         GRUprediction = MinMaxScalerY.inverse_transform(GRUprediction)[0][0]
         XGBoostPrediction = MinMaxScalerY.inverse_transform(XGBoostPrediction.reshape(-1,1))[0][0]
-        SVMPrediction = MinMaxScalerY.inverse_transform(SVMPrediction.reshape(-1, 1))[0][0]
+        SVMPrediction = SVM.predict(pd.DataFrame(Current, columns=columns)[SVMColumns])[0]
 
         #now give that to the Meta Learner
         Input = pd.DataFrame({
@@ -583,10 +592,8 @@ def Forecast(SizeSortedMeans, DataFrame, XGBoost, GRU, SVM, Meta, MetaScaler, Mi
             'MonthSin': [DF.at[i, 'MonthSin']],
             'MonthCos': [DF.at[i, 'MonthCos']],
             'air_temperature': [DF.at[i, 'air_temperature']],
-            'IsWeekend': [DF.at[i, 'IsWeekend']]
         })
-        Forecast = Meta.predict(MetaScaler.transform(Input[['XGBoost', 'GRU', 'SVM',
-               'HourSin', 'HourCos', 'DaySin', 'DayCos']]))[0]
+        Forecast = Meta.predict(MetaScaler.transform(Input[['XGBoost', 'GRU', 'SVM','HourSin', 'HourCos', 'DaySin', 'DayCos']]))[0]
 
         #store it so future predictions can be based on it, and reiterate.
         #cap forecast at 0, cos if the linear models are overly favoured, they will extrapolate below 0 sometimes if you let them.
@@ -718,8 +725,7 @@ def CalculateCosts(predictions, BuildingDataFrame, lat, lon):
 def LoadModels():
     ensDF = pd.read_csv('ensDF.csv')
     X = ensDF[['XGBoost', 'GRU', 'SVM', 'HourSin', 'HourCos', 'DaySin', 'DayCos']]
-    MetaScaler = preprocessing.StandardScaler()
-    MetaScaler.fit(X)
+    MetaScaler = joblib.load('MetaScaler.pkl')
     Meta = joblib.load('Meta.pkl')
     SVM = joblib.load('SVM.pkl')
     GRU = joblib.load('GRU.pkl')
@@ -736,7 +742,7 @@ def main():
 
     #columns = [
     #    'air_temperature', 'square_feet', 'year_built', 'floor_count',
-    #    'DaySin', 'DayCos', 'IsWeekend', 'HourSin', 'HourCos',
+    #    'DaySin', 'DayCos', 'HourSin', 'HourCos',
     #    'MonthSin', 'MonthCos', 'WeekSin', 'WeekCos',
     #    'air_temperatureShifted1', 'air_temperatureShifted2', 'air_temperatureShifted12', 'air_temperatureShifted24',
     #    'air_temperatureShifted168',
@@ -747,12 +753,23 @@ def main():
     #]
 
     columns = [
-        'air_temperature', 'square_feet', 'year_built', 'floor_count',
-        'DaySin', 'DayCos', 'IsWeekend', 'HourSin', 'HourCos',
+        'air_temperature', 'cloud_coverage', 'dew_temperature', 'precip_depth_1_hr',
+        'sea_level_pressure', 'wind_direction', 'wind_speed',
+        'square_feet', 'year_built', 'floor_count',
+        'DaySin', 'DayCos', 'HourSin', 'HourCos',
         'MonthSin', 'MonthCos', 'WeekSin', 'WeekCos',
     ]
 
     PrimaryUseCols = [col for col in PPData.columns if col.startswith('primary_use_')]
+
+    SVMColumns = [
+                     'air_temperature', 'cloud_coverage', 'dew_temperature',
+                     'wind_direction', 'wind_speed',
+                     'square_feet', 'year_built', 'floor_count',
+                     'HourSin', 'HourCos', 'DaySin', 'DayCos',
+    ]
+
+    SVMColumns += PrimaryUseCols
     columns = columns + PrimaryUseCols
     X = PPData[columns]
     Y = PPData['meter_reading'].values.reshape(-1, 1)
@@ -828,7 +845,7 @@ def main():
             print(f"\nXGBoost Model Results:\nMSE: {mse:.4f}\nMAE: {mae:.4f}\nR²: {r2:.4f}")
             ensDF['XGBoost'] = XGBoostMetaPreds
 
-            SVM, mse, mae, r2, SVMMetaPreds = TrainSVM(Xtrain, Ytrain, XMeta, YMeta, MinMaxScalerY)
+            SVM, mse, mae, r2, SVMMetaPreds = TrainSVM(Xtrain, Ytrain, XMeta, YMeta, MinMaxScalerY, SVMColumns)
             print(f"\nSVM Model Results:\nMSE: {mse:.4f}\nMAE: {mae:.4f}\nR²: {r2:.4f}")
             ensDF['SVM'] = SVMMetaPreds
 
@@ -846,13 +863,12 @@ def main():
             ensDF['MonthSin'] = Unscaled['MonthSin'].values
             ensDF['MonthCos'] = Unscaled['MonthCos'].values
             ensDF['Temperature'] = Unscaled['air_temperature'].values
-            ensDF['IsWeekend'] = Unscaled['IsWeekend'].values
 
             Meta, MetaScaler = trainMetaLearner(ensDF)
 
             #evaluating performance against training data
             XGBoostMetaPreds = XGBoost.predict(Xtest)
-            SVMMetaPreds = SVM.predict(Xtest)
+            SVMMetaPreds = SVM.predict(Xtest[SVMColumns])
             GRUMetaPreds = GRU.predict(XtestSeq)
             #scale
             XGBoostMetaPreds = MinMaxScalerY.inverse_transform(XGBoostMetaPreds.reshape(-1, 1)).flatten()
@@ -876,7 +892,6 @@ def main():
                 'MonthSin': UnscaledX['MonthSin'].values,
                 'MonthCos': UnscaledX['MonthCos'].values,
                 'Temperature': UnscaledX['air_temperature'].values,
-                'IsWeekend': UnscaledX['IsWeekend'].values
             })
 
             predictions = Meta.predict(MetaScaler.transform(ensDF[['XGBoost', 'GRU', 'SVM',
@@ -955,10 +970,11 @@ def main():
                 writeBuilding(**params)
             params["Time"] = setTime()
             #holidays will be set to all 'no' for now.
+            params['SVMColumns'] = SVMColumns
             BuildingDataFrame, lat, lon = GenerateBuildingDataframe(**params)
             if Meta == None:
                 MetaScaler, Meta, SVM, GRU, XGBoost = LoadModels()
-            MetaForecast = Forecast(SizeSortedMeans, BuildingDataFrame, XGBoost, GRU, SVM, Meta, MetaScaler, MinMaxScalerX, MinMaxScalerY, columns, Ytrain)
+            MetaForecast = Forecast(SizeSortedMeans, BuildingDataFrame, XGBoost, GRU, SVM, Meta, MetaScaler, MinMaxScalerX, MinMaxScalerY, columns, SVMColumns, Ytrain)
             PlottableForecast = pd.Series(MetaForecast)
             plt.figure(figsize=(15, 6))
             plt.plot(PlottableForecast,alpha=0.2, color='blue', label='Hourly consumption')
@@ -987,10 +1003,11 @@ def main():
                     params['HVAClower'] = int(Building['HVAClower'])
                     params['HVACupper'] = int(Building['HVACupper'])
             params["Time"] = setTime()
+            params['SVMColumns'] = SVMColumns
             BuildingDataFrame, lat, lon = GenerateBuildingDataframe(**params)
             if Meta == None:
                 MetaScaler, Meta, SVM, GRU, XGBoost = LoadModels()
-            MetaForecast = Forecast(SizeSortedMeans, BuildingDataFrame, XGBoost, GRU, SVM, Meta,MetaScaler, MinMaxScalerX, MinMaxScalerY, columns, Ytrain)
+            MetaForecast = Forecast(SizeSortedMeans, BuildingDataFrame, XGBoost, GRU, SVM, Meta, MetaScaler, MinMaxScalerX, MinMaxScalerY, columns, SVMColumns, Ytrain)
             PlottableForecast = pd.Series(MetaForecast)
             plt.figure(figsize=(15, 6))
             plt.plot(PlottableForecast, alpha=0.2, color='blue', label='Hourly consumption')
