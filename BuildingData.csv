@@ -1,1 +1,2 @@
-HouseID,squareFootage,Occupancy,LightingUsage,renewable,address,OperatingHoursExist,HVACexists,OperatingHoursStart,OperatingHoursEnd,HVACconstant,HVAClower,HVACupper
+HouseID,squareFootage,address,floor_count,year_built,Primary_Use
+london school 2000,20000,"london, UK",2,2000,Education

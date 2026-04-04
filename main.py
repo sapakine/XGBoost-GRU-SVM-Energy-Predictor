@@ -439,7 +439,7 @@ def trainMetaLearner(ensDF):
 
     return MetaModel, MetaScaler
 
-def GenerateBuildingDataframe(SVMColumns,Time,squareFootage, Occupancy, LightingUsage, renewable, address, OperatingHoursExist, HVACexists, OperatingHoursStart = None, OperatingHoursEnd = None, HVACconstant = None, HVAClower = None, HVACupper = None):
+def GenerateBuildingDataframe(SVMColumns,Time,squareFootage, address, Primary_Use, year_built, floor_count):
     #8760 periods = 1 year.
     dates = pd.date_range(start='2025-01-01 00:00:00', periods=Time, freq='h')
     DataFrame = pd.DataFrame({'timestamp': dates})
@@ -495,21 +495,15 @@ def GenerateBuildingDataframe(SVMColumns,Time,squareFootage, Occupancy, Lighting
     DataFrame['cloud_coverage'] = round(DataFrame['cloud_coverage'] / 100 * 8)
     DataFrame['square_feet'] = int(squareFootage)
     DataFrame['DayOfWeek'] = DataFrame['timestamp'].dt.day_name()
-    DataFrame['floor_count'] = int(input("Please input number of floors: "))
-    DataFrame['year_built'] = int(input("Please input year built: "))
     DataFrame['meter_reading'] = 0
+    DataFrame['year_built'] = year_built
+    DataFrame['floor_count'] = floor_count
+    DataFrame['primary_use'] = Primary_Use
 
-    choice = input("Please input building primary use [1: Education, 2: Lodging/Residential, 3: Entertainment/public assembly, 4: Public Services, 5: Office]: ")
-    primaryUseArray = ['primary_use_Education', 'primary_use_Lodging/residential','primary_use_Entertainment/public assembly', 'primary_use_Public services', 'primary_use_Office']
-    errorCheck = True
-    for idx, col in enumerate(primaryUseArray):
-        if str(idx + 1) == choice:
-            DataFrame[col] = 1
-            errorCheck = False
-        else:
-            DataFrame[col] = 0
-    if errorCheck:
-        print("ERROR WARNING: primary use designation failed")
+    UseList = ['Education', 'Lodging/residential', 'Entertainment/public assembly', 'Public services','Office']
+    for i in UseList:
+        DataFrame['primary_use_' + i] = (DataFrame['primary_use'] == i).astype(int)
+    DataFrame = DataFrame.drop(columns=['primary_use'])
 
     #preprocess
     DataFrame = preprocessDataset(DataFrame,3)
@@ -606,17 +600,13 @@ def WriteCSVHeaders():
     #just for development, writes headers in the csv
     with open('BuildingData.csv', 'a', newline='') as file:
         writer = csv.writer(file)
-        writer.writerow(["HouseID", "squareFootage", "Occupancy", "LightingUsage",
-                         "renewable","address", "OperatingHoursExist", "HVACexists",
-                         "OperatingHoursStart","OperatingHoursEnd", "HVACconstant",
-                         "HVAClower", "HVACupper"
-        ])
+        writer.writerow(["HouseID", "squareFootage","address", "floor_count", "year_built", "Primary_Use"])
 
-def writeBuilding(squareFootage, Occupancy, LightingUsage, renewable, address, OperatingHoursExist, HVACexists, OperatingHoursStart = None, OperatingHoursEnd = None, HVACconstant = None, HVAClower = None, HVACupper = None):
+def writeBuilding(squareFootage, address, floor_count, year_built, Primary_Use):
     label = input("please enter a name/label for this building: ")
     with open('BuildingData.csv', 'a', newline='') as file:
         writer = csv.writer(file)
-        writer.writerow([label,squareFootage, Occupancy, LightingUsage, renewable, address, OperatingHoursExist, HVACexists, OperatingHoursStart, OperatingHoursEnd, HVACconstant, HVAClower, HVACupper])
+        writer.writerow([label,squareFootage, address, floor_count, year_built, Primary_Use])
 
 def GetBuilding(label):
     with open('BuildingData.csv', 'r') as file:
@@ -920,50 +910,15 @@ def main():
         elif choice == '3':
             params = {}
             print("----------------BUILDING INPUT MENU----------------")
-            print("Buildings physical location/specs: ")
-            print("--------------------------------")
             params['address'] = input("Please input building address: ")
             params['squareFootage'] = input("Please input buildings square footage: ")
-            print("--------------------------------")
-            print("Human specs:")
-            print("--------------------------------")
-            print("Please input special holidays: (non functional for now, probably need a calender for this)")
-            params['Occupancy'] = input("Please input buildings occupancy: ")
-            OperatingHoursExist = input("Does your building operate/is occupied 24/7? [y/n]: ")
-            params['OperatingHoursExist'] = OperatingHoursExist
-            if OperatingHoursExist == "y":
-                print("(Oppertunity with a GUI here to allow some interaction to show what percentage of workforce is at night etc.)")
-            else:
-                params['OperatingHoursStart'] = input("please input operating hours start: (0-23)")
-                params['OperatingHoursEnd'] = input("please input operating hours end: (0-23)")
-            print("--------------------------------")
-            print("Direct Energy Specs:")
-            print("--------------------------------")
-            HVACexists = input("Does your building have HVAC?: (y/n): ")
-            params['HVACexists'] = HVACexists
-            if HVACexists == "y":
-                HVACconstant = input("Does your building have constant HVAC usage? (y/n): ")
-                params['HVACconstant'] = HVACconstant
-                if HVACconstant == "n":
-                    print("Please input the upper and lower tempurature bounds for HVAC use:")
-                    params['HVAClower'] = input("What is the lower tempurature bound?: ")
-                    params['HVACupper'] = input("What is the upper tempurature bound?: ")
-                    print("Please select any months of the year where HVAC is not utilised: (non functional for now, probably need a calender for this)")
-
-            params['LightingUsage'] = input("Does your building require constant lighting usage, even outside operating hours? (y/n): ")
-            renewable = input("Please input the rough contribution of renewable energy as a percentage. If this is unknown, please input 'x': ")
-            if renewable == 'x':
-                #okay, so this is a bit contentious. I have checked the dataset, and am not 100% certain what this means exactly.
-                #my personal deduction, is that this accounts for renewable energy produced and consumed on-site, as opposed to generated elsewhere.
-                #This is because it makes the most logical sense for impact on energy consumption numbers, and also because the values (0-30 roughly) fall vaguely in line with what I'd expect.
-                #So, what do we expect? It's actually fairly unclear how much energy non-domestic buildings generate and consume through these means, as it isn't metered.
-                #according to this government paper: https://assets.publishing.service.gov.uk/media/68a5c7618e2cb87576994d45/non-domestic-national-energy-efficiency-data-framework-2025.pdf
-                #74% of non-domestic energy consumption comes from the grid. This implies that ~26% of the consumption is from something like renewables.
-                #This number falls in-line with the upper values in the generated dataset, but I fear may be highly skewed as schoolbuildings impact on these statistics are negligible compared to
-                #factories, for example, which greatly skew the dataset. For now, I will leave it at 26, but this should be reviewed and a better figure found for an average if possible.
-                renewable = 26
-            print("--------------------------------")
-            params['renewable'] = renewable
+            params['floor_count'] = int(input("Please input number of floors: "))
+            params['year_built'] = int(input("Please input year built: "))
+            choice = input("Please input building primary use [1: Education, 2: Lodging/Residential, 3: Entertainment/public assembly, 4: Public Services, 5: Office]: ")
+            primaryUseArray = ['Education', 'Lodging/residential',
+                               'Entertainment/public assembly', 'Public services',
+                               'Office']
+            params['Primary_Use'] = primaryUseArray[int(choice) - 1]
             choice = input("do you want to save this building? [y/n]: ")
             if choice == "y":
                 #WriteCSVHeaders()
@@ -988,20 +943,10 @@ def main():
             Building = ListBuildings()
             params = {}
             params['squareFootage'] = float(Building['squareFootage'])
-            params['Occupancy'] = int(Building['Occupancy'])
-            params['LightingUsage'] = Building['LightingUsage']
-            params['renewable'] = float(Building['renewable'])
             params['address'] = Building['address']
-            params['OperatingHoursExist'] = Building['OperatingHoursExist']
-            params['HVACexists'] = Building['HVACexists']
-            if params['OperatingHoursExist'] == "n":
-                params['OperatingHoursStart'] = int(Building['OperatingHoursStart'])
-                params['OperatingHoursEnd'] = int(Building['OperatingHoursEnd'])
-            if params['HVACexists'] == "y":
-                params['HVACconstant'] = Building['HVACconstant']
-                if params['HVACconstant'] == "n":
-                    params['HVAClower'] = int(Building['HVAClower'])
-                    params['HVACupper'] = int(Building['HVACupper'])
+            params['year_built'] = Building['year_built']
+            params['floor_count'] = Building['floor_count']
+            params['Primary_Use'] = Building['Primary_Use']
             params["Time"] = setTime()
             params['SVMColumns'] = SVMColumns
             BuildingDataFrame, lat, lon = GenerateBuildingDataframe(**params)
