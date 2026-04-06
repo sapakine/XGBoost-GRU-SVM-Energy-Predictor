@@ -1,2 +1,7 @@
 HouseID,squareFootage,address,floor_count,year_built,Primary_Use
 london school 2000,20000,"london, UK",2,2000,Education
+Education building type test,20000,"colchester, UK",1,1970,Education
+Lodging/residential building test,20000,"Colchester, UK",1,1970,Lodging/residential
+Entertainment/public building test,20000,"Colchester, UK",1,1970,Entertainment/public assembly
+Public Services building test,20000,"Colchester, UK",1,1970,Public services
+Office building test,20000,"Colchester, UK",1,1970,Office

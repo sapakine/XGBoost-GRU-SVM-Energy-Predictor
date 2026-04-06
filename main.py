@@ -10,7 +10,7 @@ from sklearn import preprocessing
 from sklearn.linear_model import Ridge
 from sklearn.model_selection import train_test_split, GridSearchCV, TimeSeriesSplit
 from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
-from sklearn.svm import LinearSVR
+from sklearn import svm
 import tensorflow.keras
 from tensorflow.keras import layers
 from geopy.geocoders import Nominatim
@@ -116,16 +116,8 @@ def preprocessDataset(DataFrame, window: int = 12):
             df[ColName] = df[ColName].fillna(df[ColName].mean())
         return df
 
-    # I was smoothing energy consumption for some reason. No wonder the model couldn't predict energy far beyond the mean.
-    # I've removed it, but am adding in an 'energy trend' column so the AI gets a bit of a hand in predictions.
-    DataFrame['EnergyTrend'] = DataFrame['meter_reading'].rolling(window=window, center=False, min_periods=1).mean()
-
     print("making shifted columns...")
-    #DataFrame = shiftrow("air_temperature", DataFrame)
-    #DataFrame = shiftrow("meter_reading", DataFrame)
-    #DataFrame = shiftrow("EnergyTrend", DataFrame)
-    DataFrame = DataFrame.drop(columns=['EnergyTrend'])
-
+    DataFrame = shiftrow("meter_reading", DataFrame)
 
     #moved this after shifting rows, to see if that has an effect.
     print("smoothing columns...")
@@ -247,8 +239,12 @@ def PrintModelPerformance():
         print("Model ID: ", model[0], ", MSE: ", model[1], ", MAE: ", model[2], ", R2: ", model[3])
     print("-----------------------------")
 
-def trainXGBoost(Xtrain, Ytrain, Xtest, Ytest, MinMaxScalerY):
+def trainXGBoost(Xtrain, Ytrain, Xtest, Ytest, MinMaxScalerY, XGBoostColumns):
     print("\nTraining XGBoost model...")
+
+    # reduce down to just the columns XGBoost is training on
+    Xtrain = Xtrain[XGBoostColumns]
+    Xtest = Xtest[XGBoostColumns]
 
     choice = input("Would you like to grid search parameters? [y/n]: ")
     if choice == 'y':
@@ -361,20 +357,32 @@ def plotPredictionsvsReal(truey, predy):
 
 def TrainSVM(Xtrain, Ytrain, Xtest, Ytest,MinMaxScalerY, SVMColumns):
     print("\nTraining SVM model...")
-    model = LinearSVR()
+    model = svm.SVR()
 
     #reduce down to just the columns SVM is training on
     Xtrain = Xtrain[SVMColumns]
     Xtest = Xtest[SVMColumns]
+
+    #trying a standard scaler over the MinMax scaler, because SVM may prefer that apparantly
+    SVMScalerX = preprocessing.StandardScaler()
+    Xtrain = pd.DataFrame(SVMScalerX.fit_transform(Xtrain), columns=SVMColumns)
+    Xtest = pd.DataFrame(SVMScalerX.transform(Xtest), columns=SVMColumns)
+    joblib.dump(SVMScalerX, 'SVMScalerX.pkl')
+
     #take a sample of the sample for SVM becAuse it takes a while
-    XtrainSampled = Xtrain.iloc[-50000:]
-    YtrainSampled = Ytrain[-50000:]
+    #changed to use numpy to take samples from across the whole time range, not just the tail end
+    #325000 is reasonable ceiling if laptop is having a good day
+    indices = np.linspace(0, len(Xtrain) - 1, 270000).astype(int)
+    XtrainSampled = Xtrain.iloc[indices]
+    YtrainSampled = Ytrain[indices]
 
     choice = input("Would you like to grid search parameters? [y/n]: ")
     if choice == 'y':
         GridSearchGrid = {
+            'kernel': ['rbf'],
             'C': [0.1, 1, 10, 100],
             'epsilon': [0.01, 0.05, 0.1, 0.2],
+            'gamma': ['scale', 'auto', 0.1, 0.01]
         }
 
         Split = TimeSeriesSplit(n_splits=5)
@@ -394,7 +402,7 @@ def TrainSVM(Xtrain, Ytrain, Xtest, Ytest,MinMaxScalerY, SVMColumns):
 
     else:
         #Best Parameters: {'C': 10, 'epsilon': 0.05, 'gamma': 0.01, 'kernel': 'rbf'}
-        model = LinearSVR(C = 10, epsilon = 0.05)
+        model = svm.SVR(C = 10, epsilon = 0.05, gamma = 0.01, kernel = 'rbf')
         model.fit(XtrainSampled, YtrainSampled)
 
     predictions = model.predict(Xtest)
@@ -513,7 +521,7 @@ def GenerateBuildingDataframe(SVMColumns,Time,squareFootage, address, Primary_Us
 
     return DataFrame, lat, lon
 
-def Forecast(SizeSortedMeans, DataFrame, XGBoost, GRU, SVM, Meta, MetaScaler, MinMaxScalerX, MinMaxScalerY, columns, SVMColumns, Ytrain):
+def Forecast(SizeSortedMeans, DataFrame, XGBoost, GRU, SVM, Meta, MetaScaler, MinMaxScalerX, MinMaxScalerY, columns, SVMColumns, Ytrain, XGBoostColumns):
     DF = DataFrame.copy()
     #store the predictions in an array because dataframes are too slow for the scale of this.
     #initialise the array with mean values of tempurature from training dataset. functionally this only really affects the first value.
@@ -529,7 +537,6 @@ def Forecast(SizeSortedMeans, DataFrame, XGBoost, GRU, SVM, Meta, MetaScaler, Mi
             mean = SizeSortedMeans.get(label, mean)
 
     predictions = np.full(len(DF), mean)
-    EnergyTrend = np.full(len(DF), mean)
     # fill the shifted columns with mean values so that the GRU doesn't freak out.
 
     #for i in range(24):
@@ -538,22 +545,12 @@ def Forecast(SizeSortedMeans, DataFrame, XGBoost, GRU, SVM, Meta, MetaScaler, Mi
     #        DF.at[i, ('EnergyTrendShifted' + str(s))] = mean
     #
     for i in range(24, len(DF)):
-    #    #start actually predicting and filling in the shifted columns with real predicted values.
-    #    DF.at[i, 'meter_readingShifted1'] = predictions[i - 1]
-    #    DF.at[i, 'meter_readingShifted2'] = predictions[i - 2]
-    #    DF.at[i, 'meter_readingShifted12'] = predictions[max(0, i - 12)]
-    #    DF.at[i, 'meter_readingShifted24'] = predictions[max(0, i - 24)]
-    #    DF.at[i, 'meter_readingShifted168'] = predictions[max(0, i - 168)]
-    #
-    #    #find the trend. First, set the window.
-    #    CurWindow = predictions[max(0, i-12):i]
-    #    Trend = np.mean(CurWindow)
-    #    DF.at[i, 'EnergyTrendShifted1'] = EnergyTrend[i - 1]
-    #    DF.at[i, 'EnergyTrendShifted2'] = EnergyTrend[i - 2]
-    #    DF.at[i, 'EnergyTrendShifted12'] = EnergyTrend[max(0, i - 12)]
-    #   DF.at[i, 'EnergyTrendShifted24'] = EnergyTrend[max(0, i - 24)]
-    #    DF.at[i, 'EnergyTrendShifted168'] = EnergyTrend[max(0, i - 168)]
-    #    EnergyTrend[i] = Trend
+        #start actually predicting and filling in the shifted columns with real predicted values.
+        DF.at[i, 'meter_readingShifted1'] = predictions[i - 1]
+        DF.at[i, 'meter_readingShifted2'] = predictions[i - 2]
+        DF.at[i, 'meter_readingShifted12'] = predictions[max(0, i - 12)]
+        DF.at[i, 'meter_readingShifted24'] = predictions[max(0, i - 24)]
+        DF.at[i, 'meter_readingShifted168'] = predictions[max(0, i - 168)]
 
         #grab the current row + the GRU window
         Current = DF.iloc[[i]][columns]
@@ -565,12 +562,19 @@ def Forecast(SizeSortedMeans, DataFrame, XGBoost, GRU, SVM, Meta, MetaScaler, Mi
         GRUprediction = GRU.predict(GRUWindow)
         #decision tree is fussy about column names, so quickly convert to a dataframe
         XGBoostDF = pd.DataFrame(Current, columns=columns)
-        XGBoostPrediction = XGBoost.predict(XGBoostDF)
+        XGBoostPrediction = XGBoost.predict(XGBoostDF[XGBoostColumns])
 
         #inverse transform back to normal
         GRUprediction = MinMaxScalerY.inverse_transform(GRUprediction)[0][0]
         XGBoostPrediction = MinMaxScalerY.inverse_transform(XGBoostPrediction.reshape(-1,1))[0][0]
-        SVMPrediction = SVM.predict(pd.DataFrame(Current, columns=columns)[SVMColumns])[0]
+
+        #import and use the standard scaler for SVM
+        SVMScalerX = joblib.load('SVMScalerX.pkl')
+        SVMInput = pd.DataFrame(Current, columns=columns)[SVMColumns]
+        SVMInput = pd.DataFrame(SVMScalerX.transform(SVMInput), columns=SVMColumns)
+        SVMPrediction = SVM.predict(SVMInput)[0]
+        #wasn't inverse transforming. Have fixed:
+        SVMPrediction = MinMaxScalerY.inverse_transform([[SVMPrediction]])[0][0]
 
         #now give that to the Meta Learner
         Input = pd.DataFrame({
@@ -594,7 +598,7 @@ def Forecast(SizeSortedMeans, DataFrame, XGBoost, GRU, SVM, Meta, MetaScaler, Mi
         predictions[i] = max(0.0, Forecast)
 
     #the first 24 hours are temp so just throw them away. throw away the next day of data too to give the predictions time to settle.
-    return predictions[100:]
+    return predictions[218:]
 
 def WriteCSVHeaders():
     #just for development, writes headers in the csv
@@ -725,22 +729,12 @@ def LoadModels():
 def main():
     # Load raw data
     DataFrame, SizeSortedMeans = DataFrameOperations()
+    #save a copy so buildings can be properly seperated and sequenced for GRU
+    BuildingIDs = DataFrame['building_id'].values
     PPData = preprocessDataset(DataFrame, window=3)
     MetaForecast = []
     lat = 1.0
     lon = 1.0
-
-    #columns = [
-    #    'air_temperature', 'square_feet', 'year_built', 'floor_count',
-    #    'DaySin', 'DayCos', 'HourSin', 'HourCos',
-    #    'MonthSin', 'MonthCos', 'WeekSin', 'WeekCos',
-    #    'air_temperatureShifted1', 'air_temperatureShifted2', 'air_temperatureShifted12', 'air_temperatureShifted24',
-    #    'air_temperatureShifted168',
-    #    'meter_readingShifted1', 'meter_readingShifted2', 'meter_readingShifted12', 'meter_readingShifted24',
-    #    'meter_readingShifted168',
-    #    'EnergyTrendShifted1', 'EnergyTrendShifted2', 'EnergyTrendShifted12', 'EnergyTrendShifted24',
-    #    'EnergyTrendShifted168',
-    #]
 
     columns = [
         'air_temperature', 'cloud_coverage', 'dew_temperature', 'precip_depth_1_hr',
@@ -748,18 +742,35 @@ def main():
         'square_feet', 'year_built', 'floor_count',
         'DaySin', 'DayCos', 'HourSin', 'HourCos',
         'MonthSin', 'MonthCos', 'WeekSin', 'WeekCos',
+        'meter_readingShifted1', 'meter_readingShifted2',
+        'meter_readingShifted12', 'meter_readingShifted24',
+        'meter_readingShifted168'
     ]
 
     PrimaryUseCols = [col for col in PPData.columns if col.startswith('primary_use_')]
 
     SVMColumns = [
-                     'air_temperature', 'cloud_coverage', 'dew_temperature',
-                     'wind_direction', 'wind_speed',
-                     'square_feet', 'year_built', 'floor_count',
-                     'HourSin', 'HourCos', 'DaySin', 'DayCos',
+        'air_temperature', 'cloud_coverage', 'dew_temperature',
+        'precip_depth_1_hr', 'sea_level_pressure',
+        'wind_direction', 'wind_speed',
+        'square_feet', 'year_built', 'floor_count',
+        'HourSin', 'HourCos', 'DaySin', 'DayCos',
+        'MonthSin', 'MonthCos', 'WeekSin', 'WeekCos',
+        'meter_readingShifted1', 'meter_readingShifted2',
+        'meter_readingShifted12', 'meter_readingShifted24',
+        'meter_readingShifted168'
+    ]
+
+    XGBoostColumns = [
+        'air_temperature', 'cloud_coverage', 'dew_temperature', 'precip_depth_1_hr',
+        'sea_level_pressure', 'wind_direction', 'wind_speed',
+        'square_feet', 'year_built', 'floor_count',
+        'DaySin', 'DayCos', 'HourSin', 'HourCos',
+        'MonthSin', 'MonthCos', 'WeekSin', 'WeekCos'
     ]
 
     SVMColumns += PrimaryUseCols
+    XGBoostColumns += PrimaryUseCols
     columns = columns + PrimaryUseCols
     X = PPData[columns]
     Y = PPData['meter_reading'].values.reshape(-1, 1)
@@ -790,15 +801,31 @@ def main():
     samples = 24
     Xsequences = []
     Ysequences = []
-    for i in range(samples, len(Xscaled)):
-        Xsequences.append(Xscaled[i - samples + 1: i + 1])
-        Ysequences.append(Yscaled[i][0])
-    Xsequences = np.array(Xsequences)
-    Ysequences = np.array(Ysequences)
+    MegaArray = []
+
+    #2 nested loops will slow this down a lot, but this was necassery.
+    #Bug found here, where the window on the new dataset doesn't stay on the same building so GRU isn't properly learning per-building.
+    #Fixed through the extra loop which makes the sequences per building.
+    for building in np.unique(BuildingIDs):
+        BuildingX = Xscaled[BuildingIDs == building]
+        BuildingY = Yscaled[BuildingIDs == building]
+        BuildingIndex = np.where(BuildingIDs == building)[0]
+        #same as before but x and y set to individual building vals
+        for i in range(samples, len(BuildingX)):
+            Xsequences.append(BuildingX[i - samples + 1: i + 1])
+            Ysequences.append(BuildingY[i][0])
+            #new: add to the megaarray now too
+            MegaArray.append(BuildingIndex[i])
+
+    #have to sort back into time order now, otherwise same as before
+    Ordered = np.argsort(MegaArray)
+    Xsequences = np.array(Xsequences)[Ordered]
+    Ysequences = np.array(Ysequences)[Ordered]
+    MegaArray = np.array(MegaArray)[Ordered]
 
     #match the X dataframe and Yflat data length with the sequences
-    XdfMatched = Xdf.iloc[samples:].reset_index(drop=True)
-    YflatMatched = Yflat[samples:]
+    XdfMatched = Xdf.iloc[MegaArray].reset_index(drop=True)
+    YflatMatched = Yflat[MegaArray]
 
     TrainingEnd = (len(X) - samples) - TestSize - MetaSize + samples
     MetaEnd = (len(X) - samples) - TestSize + samples
@@ -831,7 +858,7 @@ def main():
 
             print("\nENERGY PREDICTION MODEL TRAINING\n==============================")
 
-            XGBoost, mse, mae, r2, XGBoostMetaPreds = trainXGBoost(Xtrain, Ytrain, XMeta, YMeta, MinMaxScalerY)
+            XGBoost, mse, mae, r2, XGBoostMetaPreds = trainXGBoost(Xtrain, Ytrain, XMeta, YMeta, MinMaxScalerY, XGBoostColumns)
             print(f"\nXGBoost Model Results:\nMSE: {mse:.4f}\nMAE: {mae:.4f}\nR²: {r2:.4f}")
             ensDF['XGBoost'] = XGBoostMetaPreds
 
@@ -857,7 +884,7 @@ def main():
             Meta, MetaScaler = trainMetaLearner(ensDF)
 
             #evaluating performance against training data
-            XGBoostMetaPreds = XGBoost.predict(Xtest)
+            XGBoostMetaPreds = XGBoost.predict(Xtest[XGBoostColumns])
             SVMMetaPreds = SVM.predict(Xtest[SVMColumns])
             GRUMetaPreds = GRU.predict(XtestSeq)
             #scale
@@ -929,7 +956,7 @@ def main():
             BuildingDataFrame, lat, lon = GenerateBuildingDataframe(**params)
             if Meta == None:
                 MetaScaler, Meta, SVM, GRU, XGBoost = LoadModels()
-            MetaForecast = Forecast(SizeSortedMeans, BuildingDataFrame, XGBoost, GRU, SVM, Meta, MetaScaler, MinMaxScalerX, MinMaxScalerY, columns, SVMColumns, Ytrain)
+            MetaForecast = Forecast(SizeSortedMeans, BuildingDataFrame, XGBoost, GRU, SVM, Meta, MetaScaler, MinMaxScalerX, MinMaxScalerY, columns, SVMColumns, Ytrain, XGBoostColumns)
             PlottableForecast = pd.Series(MetaForecast)
             plt.figure(figsize=(15, 6))
             plt.plot(PlottableForecast,alpha=0.2, color='blue', label='Hourly consumption')
@@ -952,7 +979,7 @@ def main():
             BuildingDataFrame, lat, lon = GenerateBuildingDataframe(**params)
             if Meta == None:
                 MetaScaler, Meta, SVM, GRU, XGBoost = LoadModels()
-            MetaForecast = Forecast(SizeSortedMeans, BuildingDataFrame, XGBoost, GRU, SVM, Meta, MetaScaler, MinMaxScalerX, MinMaxScalerY, columns, SVMColumns, Ytrain)
+            MetaForecast = Forecast(SizeSortedMeans, BuildingDataFrame, XGBoost, GRU, SVM, Meta, MetaScaler, MinMaxScalerX, MinMaxScalerY, columns, SVMColumns, Ytrain, XGBoostColumns)
             PlottableForecast = pd.Series(MetaForecast)
             plt.figure(figsize=(15, 6))
             plt.plot(PlottableForecast, alpha=0.2, color='blue', label='Hourly consumption')
